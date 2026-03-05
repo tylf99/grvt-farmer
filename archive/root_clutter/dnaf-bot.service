@@ -1,0 +1,18 @@
+[Unit]
+Description=DNAF Trading Bot (Main Service)
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/grvt-farmer
+ExecStart=/root/grvt-farmer/venv/bin/python bot_service.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+Environment=PYTHONPATH=.
+Environment=DNAF_ENV=mainnet
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+grvt-pysdk>=0.2.1
+x10-python-trading-starknet
+pytest
+pytest-asyncio
+python-dotenv
+aiosqlite
+httpx
+pydantic
+pydantic-settings
+web3
+eth-account
+asyncio
+textual
+nest_asyncio
+streamlit
+pandas
+plotly

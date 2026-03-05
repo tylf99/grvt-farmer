@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <style>
+    body {
+      width: 200px;
+      padding: 15px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background-color: #1a1a1a;
+      color: white;
+    }
+    h3 { margin-top: 0; font-size: 14px; text-align: center; }
+    .toggle-group {
+      display: flex;
+      margin-bottom: 15px;
+      background: #333;
+      border-radius: 6px;
+      padding: 2px;
+    }
+    .toggle-group button {
+      flex: 1;
+      border: none;
+      background: none;
+      color: #888;
+      padding: 8px;
+      cursor: pointer;
+      border-radius: 4px;
+      font-weight: bold;
+      transition: all 0.2s;
+    }
+    .toggle-group button.active {
+      background: #4a4a4a;
+      color: white;
+    }
+    .toggle-group.side button.active.long { color: #00ff88; }
+    .toggle-group.side button.active.short { color: #ff4a4a; }
+    
+    .action-btn {
+      width: 100%;
+      padding: 12px;
+      background: #2196f3;
+      color: white;
+      border: none;
+      border-radius: 6px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+    .action-btn:hover { background: #1976d2; }
+    .status {
+      font-size: 11px;
+      color: #888;
+      text-align: center;
+      margin-top: 10px;
+    }
+  </style>
+</head>
+<body>
+  <h3>DNAF Manual Assist</h3>
+  
+  <div class="toggle-group mode" id="modeGroup">
+    <button id="btnOpen" class="active" data-val="OPEN">OPEN</button>
+    <button id="btnClose" data-val="CLOSE">CLOSE</button>
+  </div>
+  
+  <div class="toggle-group side" id="sideGroup">
+    <button id="btnLong" class="active long" data-val="LONG">LONG</button>
+    <button id="btnShort" class="short" data-val="SHORT">SHORT</button>
+  </div>
+  
+  <button id="btnInject" class="action-btn">Fill Maker Price</button>
+  
+  <div class="status" id="status">Ready</div>
+  
+  <script src="popup.js"></script>
+</body>
+</html>

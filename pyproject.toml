@@ -1,0 +1,21 @@
+[project]
+name = "dnaf"
+version = "0.1.0"
+description = "Delta-Neutral Airdrop Farmer"
+authors = [{ name = "Tyler" }]
+dependencies = [
+    "grvt-pysdk",
+    "starknet.py",
+    "pytest",
+    "python-dotenv",
+    "aiosqlite",
+    "httpx",
+    "pydantic",
+    "web3",
+    "eth-account",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = "test_*.py"
+asyncio_mode = "auto"

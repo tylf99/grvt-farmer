@@ -1,0 +1,53 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual Environment
+venv/
+ENV/
+
+# IDEs
+.vscode/
+.idea/
+.DS_Store
+
+# Data and Logs
+*.log
+*.txt
+*.csv
+*.json
+*.db
+!pnl_data_atomic.json  # Keep if needed for dashboard? Wait, I'll ignore for now unless confirmed.
+!golden_master_trades.json # Usually diagnostic
+!pyproject.toml
+!requirements.txt
+
+# DNAF Specific
+diagnostic_output.txt
+guesses_output.txt
+tdg_output.txt
+vps_logs_dump.txt
+progress.txt
+market_data_streams.html
+forensic_audit_*.csv
+mega_audit.csv
+pnl_report_individual_trades.csv
