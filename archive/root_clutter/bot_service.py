@@ -89,11 +89,26 @@ class DNAFService:
         # 3. Start Risk Consolidator Loops
         asyncio.create_task(self.risk.run_loops())
         
+        # 4. Start Heartbeat Loop
+        asyncio.create_task(self.heartbeat_loop())
+        
         logger.info("✅ DNAF Production Service Fully Active.")
         
         # Keep alive
         while self.running:
             await asyncio.sleep(1)
+
+    async def heartbeat_loop(self):
+        """Updates a heartbeat file every 30 seconds for external watchdog monitoring."""
+        heartbeat_file = "/tmp/dnaf_bot_heartbeat"
+        while self.running:
+            try:
+                with open(heartbeat_file, "w") as f:
+                    f.write(datetime.now().isoformat())
+                await asyncio.sleep(30)
+            except Exception as e:
+                logger.error(f"Heartbeat Error: {e}")
+                await asyncio.sleep(5)
 
     async def funding_polling_loop(self):
         while self.running:

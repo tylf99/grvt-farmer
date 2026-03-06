@@ -1,15 +1,16 @@
 # Project Status
-Last Updated: 2026-03-05 11:15
+Last Updated: 2026-03-05 23:45
 
 ## Current State
-The project is in a hardened production state. All critical execution bugs related to the Extended (EXT) exchange have been resolved and verified via a formal **Mixture of Experts (MoE) Audit**.
-- **Fixed Stale Cache**: Simulated market orders on EXT now use real-time mark prices to calculate limit order bounds, bypassing the previous 60s TTL.
-- **Enforced Minimum Sizes**: Both the `RiskConsolidator` (auto-hedge) and `ExecutionManager` (atomic trades) now respect the true exchange `min_order_size` (e.g., 0.01 BNB), preventing continuous rejection loops for sub-minimum remainders.
-- **Verification**: Verified via a local unit test suite (`tests/test_ext_hardening_verification.py`, 3/3 passing) and live VPS log observation for sub-minimum BNB deltas.
-- **Manual Overrides**: The `/close_force` command is fully operational and safe to use, disabling the risk sentinel to allow manual exiting without bot interference.
+The project is in a hardened production state. All critical execution bugs and responsiveness issues have been resolved.
+- **Fixed /status Responsiveness**: Sequential blocking network calls in the Telegram bot have been eliminated.
+- **Extended Client Caching**: `get_funding_rate` now uses cached market data, reducing latency from O(N) markets to O(1).
+- **Parallel Monitoring**: `ShadowMonitor` now uses `asyncio.gather` to fetch GRVT and EXT data concurrently.
+- **Fixed Stale Cache**: Simulated market orders on EXT use real-time mark prices (bypassing the cache).
+- **Enforced Minimum Sizes**: Respects true exchange `min_order_size`, preventing rejection loops.
 
 ## What Is In Progress
-Initial monitoring phase for the hardened logic during high-volatility events.
+Initial monitoring phase for the optimized status command and hardened logic.
 
 ## Architecture
 - [Managed Services]: Bot runs as `dnaf-bot.service` on the VPS (143.198.205.131).

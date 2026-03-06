@@ -1,0 +1,14 @@
+[Unit]
+Description=DNAF Bot Self-Healing Watchdog
+After=dnaf-bot.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/grvt-farmer
+ExecStart=/bin/bash /root/grvt-farmer/dnaf_bot_watchdog.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

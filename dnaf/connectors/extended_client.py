@@ -196,14 +196,12 @@ class ExtendedClient:
     async def get_funding_rate(self, market_name: str) -> Decimal:
         """
         Fetches the latest funding rate for a market.
+        Uses markets_dict cache if available.
         """
-        # Always fetch fresh data for funding rates
-        resp = await self.sdk_client.markets_info.get_markets()
-        if resp and resp.data:
-            m_dict = {m.name: m for m in resp.data}
-            market = m_dict.get(market_name)
-            if market and hasattr(market, "market_stats"):
-                return market.market_stats.funding_rate
+        await self._ensure_markets()
+        market = self.markets_dict.get(market_name)
+        if market and hasattr(market, "market_stats"):
+            return market.market_stats.funding_rate
         return Decimal("0")
 
     async def execute_market_order_smart(

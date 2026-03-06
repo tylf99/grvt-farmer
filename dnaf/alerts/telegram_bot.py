@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import httpx
+import time
 from typing import Optional, Dict, List
 from dnaf.config import settings
 from dnaf.reports.pnl_report import PnLReportGenerator
@@ -61,20 +62,57 @@ class TelegramBot:
             logger.error(f"Error setting bot commands: {e}")
 
     async def poll_loop(self):
-        async with httpx.AsyncClient(timeout=30) as client:
-            while self.is_running:
-                try:
-                    url = f"{self.base_url}/getUpdates?offset={self.last_update_id + 1}&timeout=20"
-                    resp = await client.get(url)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        for update in data.get("result", []):
-                            self.last_update_id = update["update_id"]
-                            await self.handle_update(update)
-                except Exception as e:
-                    self._log(f"🚨 Telegram Poll Error: {e}")
-                    await asyncio.sleep(5)
-                await asyncio.sleep(0.5)
+        """Main polling loop with built-in auto-recovery for stalled connections."""
+        self._log("🚀 Telegram Polling Loop Started.")
+        consecutive_errors = 0
+        
+        while self.is_running:
+            try:
+                async with httpx.AsyncClient(timeout=30) as client:
+                    while self.is_running:
+                        try:
+                            import json
+                            params = {
+                                "offset": self.last_update_id + 1,
+                                "timeout": 20,
+                                "allowed_updates": "[]"
+                            }
+                            resp = await client.get(f"{self.base_url}/getUpdates", params=params)
+                            
+                            if resp.status_code == 200:
+                                data = resp.json()
+                                results = data.get("result", [])
+                                
+                                # Update Heartbeat File for Watchdog
+                                try:
+                                    with open("/tmp/dnaf_heartbeat", "w") as f:
+                                        f.write(str(int(time.time())))
+                                except Exception as e:
+                                    logger.error(f"Failed to write heartbeat: {e}")
+
+                                # Log progress occasionally so we know it's alive
+                                if time.time() % 300 < 1: # roughly every 5 min
+                                    self._log(f"📡 Heartbeat: Polling active (Offset: {self.last_update_id + 1})")
+                                
+                                for update in results:
+                                    self.last_update_id = update["update_id"]
+                                    await self.handle_update(update)
+                                consecutive_errors = 0
+                            else:
+                                self._log(f"⚠️ Telegram API returned {resp.status_code}")
+                                consecutive_errors += 1
+                        except Exception as e:
+                            consecutive_errors += 1
+                            self._log(f"🚨 Polling error: {e}")
+                            if consecutive_errors > 5:
+                                self._log("🔥 Too many consecutive errors. Resetting connection...")
+                                break # Break inner loop to recreate AsyncClient
+                            await asyncio.sleep(5)
+                        
+                        await asyncio.sleep(0.5)
+            except Exception as e:
+                self._log(f"💀 Critical Loop Failure: {e}")
+                await asyncio.sleep(10)
 
     async def handle_update(self, update):
         # 1. Security Check
@@ -90,22 +128,24 @@ class TelegramBot:
         if msg and "text" in msg:
             text = msg["text"].lower()
             self._log(f"Received Command: {text}")
+            
+            # Map commands to handlers
             if text == "/status":
-                await self.cmd_status()
+                asyncio.create_task(self.safe_spawn(self.cmd_status(), "Status"))
             elif text == "/rates":
-                await self.cmd_rates()
+                asyncio.create_task(self.safe_spawn(self.cmd_rates(), "Rates"))
             elif text == "/pnl":
-                await self.cmd_pnl()
+                asyncio.create_task(self.safe_spawn(self.cmd_pnl(), "PnL"))
             elif text.startswith("/trade"):
-                await self.cmd_trade_request(text)
+                asyncio.create_task(self.safe_spawn(self.cmd_trade_request(text), "Trade Request"))
             elif text.startswith("/close_force"):
-                await self.cmd_close_force(text)
+                asyncio.create_task(self.safe_spawn(self.cmd_close_force(text), "Force Close"))
             elif text.startswith("/close") and not text.startswith("/close_force"):
-                await self.cmd_close_request(text)
+                asyncio.create_task(self.safe_spawn(self.cmd_close_request(text), "Close Request"))
             elif text == "/oi":
-                await self.cmd_oi()
+                asyncio.create_task(self.safe_spawn(self.cmd_oi(), "OI"))
             elif text == "/start":
-                await self.send_message("Welcome to DNAF Operator. \nCommands: /status, /rates, /pnl, /trade, /close, /close_force")
+                asyncio.create_task(self.send_message("Welcome to DNAF Operator. \nCommands: /status, /rates, /pnl, /trade, /close, /close_force"))
         
         elif callback:
             await self.handle_callback(callback)
@@ -121,6 +161,9 @@ class TelegramBot:
 
     async def cmd_status(self):
         try:
+            # Immediate feedback
+            await self.send_message("⏳ Fetching portfolio snapshot from exchanges...")
+            
             # Trigger fresh audit
             await self.risk.shadow.audit_delta_neutrality()
             metrics = self.risk.get_consolidated_metrics()

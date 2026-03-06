@@ -41,22 +41,44 @@ class ShadowMonitor:
         }
 
         try:
-            # 0. Fetch Balances/Equity
-            try:
-                # GRVT Equity
-                g_summary = await self.grvt.get_account_summary()
-                g_equity = Decimal(str(g_summary.get("total_equity") or 0))
-                results["total_equity"] += g_equity
-                
-                # EXT Equity
-                e_bal = await self.ext.get_balances()
-                e_equity = Decimal(str(e_bal.get("total_equity") or 0))
-                results["total_equity"] += e_equity
-            except Exception as be:
-                results["errors"].append(f"Balance Audit Error: {be}")
+            # 0. Fetch Balances/Equity & Positions Parallelized
+            async def fetch_grvt_data():
+                summary = await self.grvt.get_account_summary()
+                positions = await self.grvt.get_positions()
+                return summary, positions
 
-            # 1. Fetch GRVT Positions
-            grvt_raw = await self.grvt.get_positions()
+            async def fetch_ext_data():
+                balances = await self.ext.get_balances()
+                positions = await self.ext.get_positions()
+                return balances, positions
+
+            results_list = await asyncio.gather(
+                fetch_grvt_data(),
+                fetch_ext_data(),
+                return_exceptions=True
+            )
+            
+            # Unpack GRVT
+            g_res = results_list[0]
+            if isinstance(g_res, Exception):
+                results["errors"].append(f"GRVT Audit Error: {g_res}")
+                g_summary, grvt_raw = {}, []
+            else:
+                g_summary, grvt_raw = g_res
+                results["total_equity"] += Decimal(str(g_summary.get("total_equity") or 0))
+            
+            # Unpack EXT
+            e_res = results_list[1]
+            if isinstance(e_res, Exception):
+                results["errors"].append(f"EXT Audit Error: {e_res}")
+                e_bal, e_raw_pos_resp = {}, {"positions": []}
+            else:
+                e_bal, e_raw_pos_resp = e_res
+                results["total_equity"] += Decimal(str(e_bal.get("total_equity") or 0))
+            
+            ext_raw = e_raw_pos_resp.get("positions", []) if isinstance(e_raw_pos_resp, dict) else []
+
+            # 1. Process GRVT Positions
             grvt_pos = {}
             for p in grvt_raw:
                 raw_instrument = p.get('instrument')
@@ -96,9 +118,6 @@ class ShadowMonitor:
                 results["total_upl"] += unrealized
                 results["total_realized"] += realized
 
-            # 2. Fetch Extended Positions
-            ext_raw_resp = await self.ext.get_positions()
-            ext_raw = ext_raw_resp.get("positions", [])
             ext_pos = {}
             for p in ext_raw:
                 mkt = p.get('market', '')
@@ -155,11 +174,17 @@ class ShadowMonitor:
         """
         positions = []
         try:
-            # 0. Freshen funding rate cache
-            await self.grvt.fetch_lite_funding_rates()
+            # Parallelize initial data gathering
+            async def get_grvt_positions_and_funding():
+                await self.grvt.fetch_lite_funding_rates()
+                return await self.grvt.get_positions()
 
+            grvt_task = get_grvt_positions_and_funding()
+            ext_task = self.ext.get_positions()
+
+            grvt_raw, ext_raw_resp = await asyncio.gather(grvt_task, ext_task)
+            
             # GRVT
-            grvt_raw = await self.grvt.get_positions()
             for p in grvt_raw:
                 raw_instrument = p.get('instrument', 'UNKNOWN')
                 asset = raw_instrument.split('_')[0] if '_' in raw_instrument else raw_instrument
@@ -194,8 +219,11 @@ class ShadowMonitor:
                     })
             
             # EXT
-            ext_raw_resp = await self.ext.get_positions()
             ext_raw = ext_raw_resp.get("positions", [])
+            
+            # Pre-fetch EXT markets once to satisfy ensure_markets cache
+            await self.ext._ensure_markets()
+            
             for p in ext_raw:
                 asset = p.get('market', '').split('-')[0]
                 size = float(p.get('size') or 0)
@@ -208,7 +236,7 @@ class ShadowMonitor:
                     realized = float(p.get('realised_pnl') or 0)
                     total_pnl = unrealized + realized
                     
-                    # Get funding rate (hourly)
+                    # Get funding rate (hourly) - uses cache now
                     rate = await self.ext.get_funding_rate(p.get('market', ''))
                     
                     positions.append({
