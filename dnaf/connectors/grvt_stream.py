@@ -24,6 +24,21 @@ class GrvtCcxtWSCustom(GrvtCcxtWS):
         self.rpc_responses: Dict[int, dict] = {} # ID -> Result
         self._shutdown = False
 
+    async def close(self):
+        self._shutdown = True
+        for endpoint_type in GrvtWSEndpointType:
+            ws_obj = self.ws.get(endpoint_type)
+            if ws_obj is not None and hasattr(ws_obj, "close"):
+                try:
+                    await self._close_connection(endpoint_type)
+                except Exception:
+                    logger.debug("Ignoring websocket close error during cleanup", exc_info=True)
+        if hasattr(self, "_session") and self._session is not None:
+            try:
+                await self._session.close()
+            finally:
+                self._session = None
+
     def set_auth(self, gravity_token: str, account_id: str):
         self._cookie = {
             "gravity": gravity_token,
@@ -220,12 +235,7 @@ class GRVTStreamManager:
                 await self._task
             except asyncio.CancelledError:
                 pass
-        for endpoint_type in GrvtWSEndpointType:
-            if self.ws_client.ws.get(endpoint_type) is not None:
-                await self.ws_client._close_connection(endpoint_type)
-        if hasattr(self.ws_client, "_session") and self.ws_client._session is not None:
-            await self.ws_client._session.close()
-            self.ws_client._session = None
+        await self.ws_client.close()
         logger.info("Stopped stream manager")
 
     async def _subscription_loop(self):
