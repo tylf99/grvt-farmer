@@ -1,22 +1,23 @@
 # Project Status
-Last Updated: 2026-03-05 23:45
+Last Updated: 2026-03-15 08:30
 
 ## Current State
-The project is in a hardened production state. All critical execution bugs and responsiveness issues have been resolved.
-- **Fixed /status Responsiveness**: Sequential blocking network calls in the Telegram bot have been eliminated.
-- **Extended Client Caching**: `get_funding_rate` now uses cached market data, reducing latency from O(N) markets to O(1).
-- **Parallel Monitoring**: `ShadowMonitor` now uses `asyncio.gather` to fetch GRVT and EXT data concurrently.
-- **Fixed Stale Cache**: Simulated market orders on EXT use real-time mark prices (bypassing the cache).
-- **Enforced Minimum Sizes**: Respects true exchange `min_order_size`, preventing rejection loops.
+The bot is production-usable on the DigitalOcean VPS, but it is not considered fully bulletproof.
+- **Production Host Confirmed**: Live bot runs as `dnaf-bot.service` on `143.198.205.131` from `/root/grvt-farmer`.
+- **GRVT Stream Dispatch Fixed**: Removed repeated `No callback found for stream=v1.ticker.s` log spam by correctly routing ticker messages through the ticker callback path.
+- **Graceful Shutdown Fixed**: Service now stops risk loops before connector teardown and explicitly closes GRVT SDK sessions, eliminating `Unclosed client session` and `RuntimeError: no running event loop` errors during restart.
+- **Startup / Runtime Supervision Added**: Critical service tasks are now supervised. If the funding poller, Telegram bot, risk manager, or heartbeat task dies unexpectedly, the service fails fast so `systemd` can restart it.
+- **Targeted Regression Tests Added**: Focused tests now cover GRVT stream dispatch, GRVT client shutdown cleanup, and service supervision behavior.
 
 ## What Is In Progress
-Initial monitoring phase for the optimized status command and hardened logic.
+Short live-monitoring phase for the new service supervision and shutdown hardening.
 
 ## Architecture
 - [Managed Services]: Bot runs as `dnaf-bot.service` on the VPS (143.198.205.131).
 - [Shadow Auditor]: Performs independent delta and PnL audits directly against exchange APIs.
 - [Execution Hardening]: Real-time SDK polling inside execution loops to ensure limit order proximity to the book.
 - [Emergency Exit]: Aggressive 3% slippage GTT with sentinel silencing for manual overrides.
+- [Service Supervision]: `bot_service.py` supervises critical long-lived tasks and escalates unexpected task death to process failure.
 
 ## What Has Been Tried and Abandoned
 | Approach | Reason Abandoned | Date |
@@ -33,9 +34,15 @@ Initial monitoring phase for the optimized status command and hardened logic.
 
 ## Known Issues
 - ZEC desync of ~0.03 exists due to exchange lot-size limits (0.10 min).
+- Existing broader test suite is not fully clean:
+  - `tests/test_monitor_logic.py` is broken due to missing fixtures.
+  - `tests/unit/test_execution_safety.py::test_zec_loop_break_logic` is stale and still targets removed execution paths.
+- Telegram polling still subscribes with `allowed_updates="[]"`, so unsupported Telegram update shapes are still a reliability risk until explicitly filtered or constrained.
+- Duplicate-fill and slow-hedge risks are reduced but not proven eliminated under all live volatility conditions.
 
 ## Environment Notes
 - **VPS**: 143.198.205.131
-- **Logs**: `journalctl -u dnaf-bot -f`
+- **Logs**: `journalctl -u dnaf-bot.service -f`
 - **Audit Tool**: `PYTHONPATH=. ./venv/bin/python3 tools/deep_vps_audit.py`
 - **Audit Artifact**: `audit_moe_hardening.md` (Formal MoE review)
+- **Git**: Production hardening committed to `origin/main` at `0be7eda`
