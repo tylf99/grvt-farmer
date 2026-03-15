@@ -25,6 +25,34 @@ class ExecutionManager:
             self.log_callback(msg)
         logger.info(msg)
 
+    async def _notify_trade_closed_early(
+        self,
+        asset: str,
+        status_str: str,
+        requested_size: float,
+        filled_size: float,
+        limit_price: float,
+    ):
+        if filled_size <= 0:
+            msg = (
+                f"🛑 **ENTRY ORDER CLOSED UNFILLED**\n"
+                f"Asset: {asset}\n"
+                f"Status: {status_str}\n"
+                f"Requested: {requested_size:.4f}\n"
+                f"Filled: 0.0000\n"
+                f"Limit: ${limit_price}"
+            )
+        else:
+            msg = (
+                f"⚠️ **ENTRY ORDER CLOSED PARTIAL**\n"
+                f"Asset: {asset}\n"
+                f"Status: {status_str}\n"
+                f"Requested: {requested_size:.4f}\n"
+                f"Filled: {filled_size:.4f}\n"
+                f"Limit: ${limit_price}"
+            )
+        await self.telegram.send_message(msg)
+
     async def execute_atomic_trade(self, asset: str, size_usd: float, direction: str):
         """Standard atomic leg execution: Maker on GRVT, Hedge on EXT."""
         # 0. Silence Risk Consolidator for this asset
@@ -213,11 +241,19 @@ class ExecutionManager:
                                 # Even if the hedge failed, we move the pointer forward to capture next fills.
                                 filled_size = current_filled 
 
-                    if status.get('status') in ['FILLED', 'CANCELLED', 'REJECTED']:
+                    status_str = status.get('status', 'UNKNOWN')
+                    if status_str in ['FILLED', 'CANCELLED', 'REJECTED']:
                         if current_filled >= size_token * 0.99:
                             self._log(f"✅ Trade {asset} Completed ({current_filled}/{size_token})")
                         else:
                             self._log(f"🛑 Trade {asset} Closed Early ({current_filled}/{size_token})")
+                            await self._notify_trade_closed_early(
+                                asset=asset,
+                                status_str=status_str,
+                                requested_size=size_token,
+                                filled_size=current_filled,
+                                limit_price=float(limit_price),
+                            )
                         break
             finally:
                 # Cleanup: Unsubscribe (Optional, but good practice if SDK supported it easily)
