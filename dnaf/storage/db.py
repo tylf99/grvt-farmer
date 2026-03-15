@@ -27,6 +27,14 @@ class TradeLogger:
                     notified_24h BOOLEAN DEFAULT 0
                 )
             """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS alerted_fills (
+                    fill_id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    trade_timestamp REAL NOT NULL,
+                    alerted_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
             # Migration: Ensure new columns exist
             try:
                 await db.execute("ALTER TABLE trades ADD COLUMN grvt_client_id TEXT")
@@ -36,6 +44,10 @@ class TradeLogger:
                 await db.execute("ALTER TABLE trades ADD COLUMN notified_24h BOOLEAN DEFAULT 0")
             except Exception:
                 pass
+            await db.execute("""
+                DELETE FROM alerted_fills
+                WHERE trade_timestamp < strftime('%s', 'now') - 86400
+            """)
             await db.commit()
 
     async def log_trade(self, pair: str, grvt_id: str, ext_id: str, side: str, size: float, p_grvt: float, p_ext: float, delta: float, status: str, client_id: Optional[str] = None):
@@ -138,4 +150,33 @@ class TradeLogger:
                 AND id = (SELECT id FROM trades WHERE pair = ? ORDER BY timestamp DESC LIMIT 1)
             """
             await db.execute(query, (pair, pair))
+            await db.commit()
+
+    async def get_recent_alerted_fill_ids(self, since_ts: float) -> List[str]:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT fill_id FROM alerted_fills WHERE trade_timestamp >= ?",
+                (since_ts,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+                return [row[0] for row in rows]
+
+    async def was_fill_alerted(self, fill_id: str) -> bool:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT 1 FROM alerted_fills WHERE fill_id = ? LIMIT 1",
+                (fill_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+                return bool(row)
+
+    async def record_fill_alert(self, fill_id: str, platform: str, trade_timestamp: float):
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO alerted_fills (fill_id, platform, trade_timestamp)
+                VALUES (?, ?, ?)
+                """,
+                (fill_id, platform, trade_timestamp),
+            )
             await db.commit()

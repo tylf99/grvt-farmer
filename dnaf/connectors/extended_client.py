@@ -45,6 +45,43 @@ class ExtendedClient:
         self.markets_cache_time: float = 0
         self.MARKETS_CACHE_TTL: int = 60 # 60 seconds
 
+    async def _reconcile_terminal_fill(
+        self,
+        order_id: str,
+        expected_size: Decimal,
+        initial_filled: Decimal,
+        attempts: int = 5,
+        delay: float = 0.15,
+    ) -> Decimal:
+        """
+        Extended's indexer sometimes reports FILLED before the filled amount field catches up.
+        Give it a short window to reconcile. If it still claims FILLED with 0 filled,
+        infer the requested size to avoid false partial/empty interpretation upstream.
+        """
+        if initial_filled > Decimal("0"):
+            return initial_filled
+
+        reconciled = initial_filled
+        for _ in range(attempts):
+            await asyncio.sleep(delay)
+            try:
+                status_resp = await self.sdk_client.account.get_order_by_id(order_id)
+                if status_resp and status_resp.data:
+                    reconciled = Decimal(str(getattr(status_resp.data, 'filled_amount_of_synthetic', 0)))
+                    if reconciled > Decimal("0"):
+                        logger.info(
+                            f"Extended order {order_id}: reconciled filled amount to {reconciled}/{expected_size}"
+                        )
+                        return reconciled
+            except Exception as reconcile_err:
+                logger.warning(f"Fill reconciliation poll error for {order_id}: {reconcile_err}")
+
+        logger.warning(
+            f"Extended order {order_id}: terminal FILLED persisted with 0 reported fill. "
+            f"Inferring requested size {expected_size}."
+        )
+        return expected_size
+
     async def _ensure_markets(self):
         """
         Ensures market data and correct Vault ID are loaded.
@@ -341,9 +378,11 @@ class ExtendedClient:
                             logger.info(f"Extended order {order_id}: status={status_str}, filled={order_filled}/{size_str}")
                             
                             if status_str == 'FILLED':
-                                # Ensure we record the filled size properly if API hasn't synced the data field yet
-                                if order_filled == Decimal("0"):
-                                    order_filled = Decimal(size_str)
+                                order_filled = await self._reconcile_terminal_fill(
+                                    order_id=order_id,
+                                    expected_size=Decimal(size_str),
+                                    initial_filled=order_filled,
+                                )
                                 
                                 # Fully filled - update totals and return success
                                 total_filled += order_filled

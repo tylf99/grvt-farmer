@@ -10,23 +10,34 @@ class TelegramAlerts:
         self.chat_id = chat_id
         self.base_url = f"https://api.telegram.org/bot{self.token}"
 
-    async def send_message(self, text: str):
-        if not self.token or not self.chat_id:
-            logger.warning("Telegram token or chat_id not set. Skipping alert.")
-            return False, "Token or Chat ID not set"
-
+    async def _post_message(self, text: str, parse_mode: str | None):
         url = f"{self.base_url}/sendMessage"
         payload = {
             "chat_id": self.chat_id,
             "text": text,
-            "parse_mode": "Markdown"
         }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+
+        async with httpx.AsyncClient() as client:
+            return await client.post(url, json=payload)
+
+    async def send_message(self, text: str):
+        if not self.token or not self.chat_id:
+            logger.warning("Telegram token or chat_id not set. Skipping alert.")
+            return False, "Token or Chat ID not set"
         
         try:
-            async with httpx.AsyncClient() as client:
-                resp = await client.post(url, json=payload)
-                resp.raise_for_status()
-                return True, resp.json()
+            resp = await self._post_message(text, "Markdown")
+            if resp.status_code == 400:
+                logger.warning(
+                    "Telegram rejected Markdown payload; retrying without parse mode: %s",
+                    resp.text,
+                )
+                resp = await self._post_message(text, None)
+
+            resp.raise_for_status()
+            return True, resp.json()
         except Exception as e:
             err_msg = f"Failed to send Telegram alert: {e}"
             logger.error(err_msg)

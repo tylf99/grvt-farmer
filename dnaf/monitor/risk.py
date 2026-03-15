@@ -62,6 +62,7 @@ class RiskConsolidator:
 
         # 0. Immediate Startup Audit & Auto-Hedge Check
         self._log("🛡️ Performing Startup Risk Audit...")
+        self.seen_fill_ids = set(await self.db.get_recent_alerted_fill_ids(self.startup_ts))
         await self.shadow.audit_delta_neutrality()
         await self.auto_correct_desync()
 
@@ -106,7 +107,7 @@ class RiskConsolidator:
                     resp = await self.grvt.raw_client.fill_history_v1(req)
                     if resp.result:
                         for f in resp.result:
-                            self._process_fill_alert("GRVT", f)
+                            await self._process_fill_alert("GRVT", f)
                 except Exception as e:
                     logger.warning(f"GRVT Fill Poll Error: {e}")
 
@@ -114,7 +115,7 @@ class RiskConsolidator:
                 try:
                     trades = await self.ext.get_trades(limit=5)
                     for t in trades:
-                        self._process_fill_alert("EXT", t)
+                        await self._process_fill_alert("EXT", t)
                 except Exception as e:
                     logger.warning(f"EXT Trade Poll Error: {e}")
                     
@@ -123,7 +124,7 @@ class RiskConsolidator:
                 
             await asyncio.sleep(interval)
 
-    def _process_fill_alert(self, platform: str, fill: Any):
+    async def _process_fill_alert(self, platform: str, fill: Any):
         """
         Normalizes fill data and sends alert if new.
         """
@@ -165,8 +166,13 @@ class RiskConsolidator:
             uid = f"{platform}_{trade_id}"
             if uid in self.seen_fill_ids:
                 return
-            
+
+            if await self.db.was_fill_alerted(uid):
+                self.seen_fill_ids.add(uid)
+                return
+
             self.seen_fill_ids.add(uid)
+            await self.db.record_fill_alert(uid, platform, ts)
             
             # Send Alert
             # Use unified alert format
