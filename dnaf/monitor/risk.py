@@ -41,6 +41,7 @@ class RiskConsolidator:
         
         self.MARGIN_THRESHOLD = 0.80
         self.SETTLEMENT_DELAY = 30 # Seconds to wait for exchange APIs to sync
+        self.AUTO_CORRECT_DESYNC_ENABLED = False
         self.last_execution_ts: Dict[str, float] = {} # asset -> timestamp
         self.log_callback = None
         self._running = False
@@ -64,7 +65,6 @@ class RiskConsolidator:
         self._log("🛡️ Performing Startup Risk Audit...")
         self.seen_fill_ids = set(await self.db.get_recent_alerted_fill_ids(self.startup_ts))
         await self.shadow.audit_delta_neutrality()
-        await self.auto_correct_desync()
 
         self._tasks = [
             asyncio.create_task(self.shadow.run_loop(interval=10)),
@@ -227,8 +227,17 @@ class RiskConsolidator:
 
                 # 3. Autonomous Correction
                 if "DELTA_DESYNC" in self.active_alerts:
-                    # Persistent desync detected. Attempt auto-correction.
-                    await self.auto_correct_desync()
+                    if self.AUTO_CORRECT_DESYNC_ENABLED:
+                        await self.auto_correct_desync()
+                    elif "AUTO_CORRECT_DISABLED" not in self.active_alerts:
+                        self.active_alerts.add("AUTO_CORRECT_DISABLED")
+                        await self.telegram.send_message(
+                            "🛑 **AUTO-CORRECT DISABLED**\n"
+                            "Possible desync detected. No automatic trades will be placed.\n"
+                            "Use `/status` and review positions manually."
+                        )
+                else:
+                    self.active_alerts.discard("AUTO_CORRECT_DISABLED")
 
             except Exception as e:
                 logger.error(f"Risk Sentinel Step Failed: {e}")
@@ -369,6 +378,10 @@ class RiskConsolidator:
         Autonomous market closes of unhedged legs.
         Restores delta-neutrality by hedging naked legs on EXT.
         """
+        if not self.AUTO_CORRECT_DESYNC_ENABLED:
+            self._log("🛑 Auto-correct desync is disabled. Skipping automatic hedge.")
+            return
+
         audit = self.shadow.last_audit_data
         if audit.get("status") != "DESYNC":
             return

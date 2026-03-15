@@ -78,6 +78,12 @@ class ShadowMonitor:
             
             ext_raw = e_raw_pos_resp.get("positions", []) if isinstance(e_raw_pos_resp, dict) else []
 
+            if results["errors"]:
+                results["status"] = "ERROR"
+                self.last_audit_data = results
+                logger.error(f"Shadow audit aborted due to exchange fetch errors: {results['errors']}")
+                return results
+
             # 1. Process GRVT Positions
             grvt_pos = {}
             for p in grvt_raw:
