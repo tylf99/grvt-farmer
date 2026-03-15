@@ -3,6 +3,7 @@ import time
 import asyncio
 import random
 import logging
+from contextlib import suppress
 from decimal import Decimal
 from typing import List, Dict, Any, Optional
 from pysdk import grvt_raw_types as types
@@ -39,23 +40,33 @@ class GRVTClient:
         
         # We need to perform an initial call to ensure auth cookies are populated
         # Only if strict auth is needed for funding streams
-        asyncio.create_task(self._ensure_stream_auth())
+        self._stream_auth_task = asyncio.create_task(self._ensure_stream_auth())
 
     async def _ensure_stream_auth(self):
         """Ensures the stream manager has auth cookies."""
         try:
+            session = getattr(self.raw_client, "_session", None)
+            if session is None or session.closed:
+                return
+
             # Force a cheap call to populate cookies if needed
-            if not self.raw_client._session.cookie_jar:
+            if not session.cookie_jar:
                 await self.get_account_summary()
-                
+
+            session = getattr(self.raw_client, "_session", None)
+            if session is None or session.closed:
+                return
+
             gravity = None
-            for cookie in self.raw_client._session.cookie_jar:
+            for cookie in session.cookie_jar:
                 if cookie.key == "gravity":
                     gravity = cookie.value
-                    
+
             if gravity:
                 self.stream_manager.set_auth(gravity, self.auth.account_id)
                 # logger.info("Stream Manager Authenticated")
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.warning(f"Failed to set stream auth: {e}")
 
@@ -619,8 +630,18 @@ class GRVTClient:
         """
         Closes the underlying HTTP session.
         """
+        task = getattr(self, "_stream_auth_task", None)
+        if task and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        self._stream_auth_task = None
+
         if hasattr(self.raw_client, "close"):
             await self.raw_client.close()
-        # Fallback if SDK doesn't expose close but has _session
-        elif hasattr(self.raw_client, "_session") and self.raw_client._session:
-            await self.raw_client._session.close()
+
+        session = getattr(self.raw_client, "_session", None)
+        if session and not session.closed:
+            await session.close()
+        if hasattr(self.raw_client, "_session"):
+            self.raw_client._session = None

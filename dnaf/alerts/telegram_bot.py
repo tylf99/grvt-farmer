@@ -37,7 +37,7 @@ class TelegramBot:
         self._log("Telegram Operator Bot Starting...")
         await self.setup_commands()
         self._log("✅ Telegram Operator Bot Fully Active.")
-        asyncio.create_task(self.poll_loop())
+        await self.poll_loop()
 
     async def setup_commands(self):
         """Registers commands with Telegram for the Menu button."""

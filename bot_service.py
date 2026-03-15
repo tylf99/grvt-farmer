@@ -3,6 +3,7 @@ import logging
 import signal
 import sys
 import os
+from contextlib import suppress
 from datetime import datetime
 
 # Set PYTHONPATH to project root to ensure imports work correctly
@@ -50,6 +51,11 @@ class DNAFService:
         self.tg_bot = TelegramBot(self.executor, self.risk)
         
         self.running = False
+        self._shutdown_lock = asyncio.Lock()
+        self._shutdown_complete = asyncio.Event()
+        self._critical_tasks: dict[str, asyncio.Task] = {}
+        self._fatal_error: Exception | None = None
+        self._stopping = False
 
     def log_msg(self, msg: str):
         # Mirror DNAFTerminal.log_msg for manager callbacks
@@ -62,9 +68,52 @@ class DNAFService:
         except:
             pass
 
+    async def _run_startup_step(self, label: str, operation, retries: int = 3, delay: int = 5):
+        last_error = None
+        for attempt in range(1, retries + 1):
+            try:
+                await operation()
+                return
+            except Exception as e:
+                last_error = e
+                logger.warning(f"{label} failed on startup (attempt {attempt}/{retries}): {e}")
+                if attempt < retries:
+                    await asyncio.sleep(delay)
+        raise RuntimeError(f"{label} failed after {retries} attempts") from last_error
+
+    def _spawn_critical_task(self, name: str, coro):
+        task = asyncio.create_task(coro, name=f"dnaf:{name}")
+        self._critical_tasks[name] = task
+        task.add_done_callback(lambda done_task, task_name=name: self._handle_critical_task_done(task_name, done_task))
+        return task
+
+    def _handle_critical_task_done(self, name: str, task: asyncio.Task):
+        self._critical_tasks.pop(name, None)
+
+        if task.cancelled() or self._stopping:
+            return
+
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            return
+
+        if exc is None:
+            exc = RuntimeError(f"Critical task '{name}' exited unexpectedly")
+
+        logger.critical(f"Critical task '{name}' failed: {exc}", exc_info=exc)
+        if self._fatal_error is None:
+            fatal_error = RuntimeError(f"Critical task '{name}' failed")
+            fatal_error.__cause__ = exc
+            self._fatal_error = fatal_error
+        asyncio.create_task(self.stop())
+
     async def start(self):
         logger.info(f"🚀 DNAF Production Service ({self.env}) Initializing...")
         self.running = True
+        self._shutdown_complete.clear()
+        self._stopping = False
+        self._fatal_error = None
         
         # Set log callbacks
         self.executor.set_logger(self.log_msg)
@@ -76,27 +125,26 @@ class DNAFService:
         
         # 1. Start Clients & Streams
         logger.info("📡 Starting Data API Streams...")
-        await self.grvt.fetch_lite_funding_rates()
-        asyncio.create_task(self.funding_polling_loop())
+        await self._run_startup_step("Initial GRVT funding fetch", self.grvt.fetch_lite_funding_rates)
         
         # Price Stream
         initial_instruments = ["BTC_USDT_Perp", "ETH_USDT_Perp", "SOL_USDT_Perp"]
-        await self.grvt.stream_manager.start(initial_instruments)
+        await self._run_startup_step(
+            "GRVT stream startup",
+            lambda: self.grvt.stream_manager.start(initial_instruments),
+        )
         
-        # 2. Start Telegram Bot
-        asyncio.create_task(self.tg_bot.start())
-        
-        # 3. Start Risk Consolidator Loops
-        asyncio.create_task(self.risk.run_loops())
-        
-        # 4. Start Heartbeat Loop
-        asyncio.create_task(self.heartbeat_loop())
+        # 2. Start supervised background loops
+        self._spawn_critical_task("funding-poller", self.funding_polling_loop())
+        self._spawn_critical_task("telegram-bot", self.tg_bot.start())
+        self._spawn_critical_task("risk", self.risk.run_loops())
+        self._spawn_critical_task("heartbeat", self.heartbeat_loop())
         
         logger.info("✅ DNAF Production Service Fully Active.")
         
-        # Keep alive
-        while self.running:
-            await asyncio.sleep(1)
+        await self._shutdown_complete.wait()
+        if self._fatal_error is not None:
+            raise self._fatal_error
 
     async def heartbeat_loop(self):
         """Updates a heartbeat file every 30 seconds for external watchdog monitoring."""
@@ -120,8 +168,35 @@ class DNAFService:
                 await asyncio.sleep(30)
 
     async def stop(self):
-        logger.info("🛑 Shutting down DNAF Service...")
-        self.running = False
+        async with self._shutdown_lock:
+            if self._stopping:
+                return
+
+            self._stopping = True
+            logger.info("🛑 Shutting down DNAF Service...")
+            self.running = False
+            self.tg_bot.is_running = False
+
+            await self.risk.stop()
+            for name, task in list(self._critical_tasks.items()):
+                if task.done():
+                    continue
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+                self._critical_tasks.pop(name, None)
+
+            cleanup_steps = [
+                self.grvt.stream_manager.stop,
+                self.grvt.close,
+                self.ext.close,
+            ]
+            for cleanup in cleanup_steps:
+                try:
+                    await cleanup()
+                except Exception as e:
+                    logger.error(f"Shutdown cleanup error: {e}")
+            self._shutdown_complete.set()
 
 if __name__ == "__main__":
     async def main():

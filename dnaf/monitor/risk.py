@@ -43,6 +43,8 @@ class RiskConsolidator:
         self.SETTLEMENT_DELAY = 30 # Seconds to wait for exchange APIs to sync
         self.last_execution_ts: Dict[str, float] = {} # asset -> timestamp
         self.log_callback = None
+        self._running = False
+        self._tasks: List[asyncio.Task] = []
 
     def set_logger(self, callback):
         self.log_callback = callback
@@ -56,26 +58,42 @@ class RiskConsolidator:
         
     async def run_loops(self):
         """Starts all monitoring subprocesses."""
+        self._running = True
+
         # 0. Immediate Startup Audit & Auto-Hedge Check
         self._log("🛡️ Performing Startup Risk Audit...")
         await self.shadow.audit_delta_neutrality()
         await self.auto_correct_desync()
-        
-        asyncio.create_task(self.shadow.run_loop(interval=10))
-        asyncio.create_task(self.reconciler.run_loop(interval=3600))
-        asyncio.create_task(self.risk_sentinel_loop(interval=5))
-        asyncio.create_task(self.scheduler_loop(interval=3600))
-        asyncio.create_task(self.fill_monitor_loop(interval=30))
-        asyncio.create_task(self.pair_closure_loop(interval=600))  # Check every 10 mins
-        asyncio.create_task(self.age_monitor_loop(interval=300))   # Check every 5 mins
+
+        self._tasks = [
+            asyncio.create_task(self.shadow.run_loop(interval=10)),
+            asyncio.create_task(self.reconciler.run_loop(interval=3600)),
+            asyncio.create_task(self.risk_sentinel_loop(interval=5)),
+            asyncio.create_task(self.scheduler_loop(interval=3600)),
+            asyncio.create_task(self.fill_monitor_loop(interval=30)),
+            asyncio.create_task(self.pair_closure_loop(interval=600)),  # Check every 10 mins
+            asyncio.create_task(self.age_monitor_loop(interval=300)),   # Check every 5 mins
+        ]
         self._log("✅ DNAF Risk Consolidator Integrated & Running.")
+        try:
+            await asyncio.gather(*self._tasks)
+        finally:
+            self._tasks = []
+
+    async def stop(self):
+        self._running = False
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks = []
 
     async def fill_monitor_loop(self, interval: int = 30):
         """
         Polls for new fills/trades on both exchanges and triggers alerts.
         Catches manual trades and bot trades alike.
         """
-        while True:
+        while self._running:
             try:
                 # 1. Check GRVT Fills
                 # We need to access raw client fill history or wrapper
@@ -171,7 +189,7 @@ class RiskConsolidator:
         """
         Consolidated Risk Sentinel: Checks Margin and Shadow Desync.
         """
-        while True:
+        while self._running:
             try:
                 # 1. Check Margin
                 summary = await self.grvt.get_account_summary()
@@ -228,7 +246,7 @@ class RiskConsolidator:
 
     async def scheduler_loop(self, interval: int = 3600):
         """Background loop for scheduled alerts (e.g., Tuesday Reset)."""
-        while True:
+        while self._running:
             try:
                 await self.scheduler.check_reminders()
             except Exception as e:
@@ -240,7 +258,7 @@ class RiskConsolidator:
         Monitors for closed trade pairs and sends detailed reports.
         Runs every 10 minutes to avoid spam.
         """
-        while True:
+        while self._running:
             try:
                 await asyncio.sleep(interval)
                 
@@ -276,7 +294,7 @@ class RiskConsolidator:
         Monitors active positions and proactively notifies if they reach 24 hours.
         """
         self._log("🕒 Trade Age Monitor Loop Started.")
-        while True:
+        while self._running:
             try:
                 # 1. Get all active trades from DB
                 open_trades = await self.db.get_all_open_trades()

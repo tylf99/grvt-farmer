@@ -22,6 +22,7 @@ class GrvtCcxtWSCustom(GrvtCcxtWS):
                 loop = asyncio.get_event_loop()
         super().__init__(env=env, loop=loop, parameters=parameters)
         self.rpc_responses: Dict[int, dict] = {} # ID -> Result
+        self._shutdown = False
 
     def set_auth(self, gravity_token: str, account_id: str):
         self._cookie = {
@@ -37,7 +38,7 @@ class GrvtCcxtWSCustom(GrvtCcxtWS):
         """
         import websockets.exceptions
         FN = f"{self._clsname} _read_messages {grvt_endpoint_type.value}"
-        while True:
+        while not self._shutdown:
             if self.is_connection_open(grvt_endpoint_type):
                 try:
                     response = await asyncio.wait_for(
@@ -60,7 +61,9 @@ class GrvtCcxtWSCustom(GrvtCcxtWS):
                         if "feed" in message or "data" in message:
                             stream_subscribed: str | None = message.get("stream")
                             # Some messages use 'selector', others use 'feed' for the account/instrument ID
-                            selector: str = message.get("selector") or message.get("feed")
+                            selector = message.get("selector") or message.get("feed")
+                            if isinstance(selector, list):
+                                selector = selector[0] if selector else None
                             
                             if stream_subscribed and selector:
                                 # 1. Direct/Fuzzy Callback Dispatch
@@ -86,6 +89,7 @@ class GrvtCcxtWSCustom(GrvtCcxtWS):
                                                 callback = sub_cb
                                                 break
 
+                                handled_by_ticker_callback = False
                                 if callback:
                                     # logger.info(f"🎯 Dispatching to callback for {stream_subscribed} | {selector}")
                                     if asyncio.iscoroutinefunction(callback):
@@ -97,8 +101,11 @@ class GrvtCcxtWSCustom(GrvtCcxtWS):
                                     stream: str = self.get_non_versioned_stream(stream_subscribed)
                                     self._last_message[stream] = message
                                 else:
-                                    logger.warning(f"⚠️ No callback found for stream={stream_subscribed}, selector={selector}")
-                                    logger.debug(f"Available callbacks for {grvt_endpoint_type.value}: {list(self.callbacks[grvt_endpoint_type].keys())}")
+                                    if "ticker" in stream_subscribed and hasattr(self, "ticker_callback") and self.ticker_callback:
+                                        handled_by_ticker_callback = True
+                                    if not handled_by_ticker_callback:
+                                        logger.warning(f"⚠️ No callback found for stream={stream_subscribed}, selector={selector}")
+                                        logger.debug(f"Available callbacks for {grvt_endpoint_type.value}: {list(self.callbacks[grvt_endpoint_type].keys())}")
 
                                 # Legacy/Internal Dispatch for ticker_callback (Used by GRVTStreamManager)
                                 if "ticker" in stream_subscribed:
@@ -115,11 +122,15 @@ class GrvtCcxtWSCustom(GrvtCcxtWS):
                     websockets.exceptions.ConnectionClosedError,
                     websockets.exceptions.ConnectionClosedOK,
                 ):
+                    if self._shutdown:
+                        break
                     self.logger.exception(f"{FN} connection closed")
                     await self._reconnect(grvt_endpoint_type)
                 except asyncio.TimeoutError:
                     pass
                 except Exception:
+                    if self._shutdown:
+                        break
                     self.logger.exception(f"{FN} connection failed")
                     await asyncio.sleep(1)
             else:
@@ -194,13 +205,19 @@ class GRVTStreamManager:
 
     async def stop(self):
         self._running = False
+        self.ws_client._shutdown = True
         if self._task:
             self._task.cancel()
             try:
                 await self._task
             except asyncio.CancelledError:
                 pass
-        await self.ws_client.close()
+        for endpoint_type in GrvtWSEndpointType:
+            if self.ws_client.ws.get(endpoint_type) is not None:
+                await self.ws_client._close_connection(endpoint_type)
+        if hasattr(self.ws_client, "_session") and self.ws_client._session is not None:
+            await self.ws_client._session.close()
+            self.ws_client._session = None
         logger.info("Stopped stream manager")
 
     async def _subscription_loop(self):
