@@ -152,6 +152,8 @@ class GRVTStreamManager:
         
         self.funding_cache: Dict[str, dict] = {} # Legacy fallback (Phase 11)
         self.active_instruments: List[str] = []
+        self._subscribed_instruments: set[str] = set()
+        self._market_data_connected = False
         self._running = False
         self._task = None
 
@@ -170,6 +172,8 @@ class GRVTStreamManager:
     async def _subscribe(self, instrument: str):
         # Use SDK internal helper to constructing payload correctly
         # Switch back to Legacy endpoint as RPC returned 1100
+        if instrument in self._subscribed_instruments:
+            return
         try:
              # Try ticker.s + Rate Selector (Integer, no unit)
              # Ref: pysdk/grvt_raw_types.py line 932 (Snapshot: 500, 1000)
@@ -180,6 +184,7 @@ class GRVTStreamManager:
                  "v1.ticker.s", 
                  selector
              )
+             self._subscribed_instruments.add(instrument)
              logger.info(f"Subscribed to {instrument} ticker (Legacy Helper)")
         except Exception as e:
             logger.error(f"Subscription Error: {e}")
@@ -192,6 +197,7 @@ class GRVTStreamManager:
         # Note: Ticker streaming uses legacy MARKET_DATA endpoint.
         if not self.ws_client.is_connection_open(GrvtWSEndpointType.MARKET_DATA):
              await self.ws_client.connect_channel(GrvtWSEndpointType.MARKET_DATA)
+             self._market_data_connected = True
 
         if not self._running:
             self._running = True
@@ -205,6 +211,8 @@ class GRVTStreamManager:
 
     async def stop(self):
         self._running = False
+        self._market_data_connected = False
+        self._subscribed_instruments.clear()
         self.ws_client._shutdown = True
         if self._task:
             self._task.cancel()
@@ -224,18 +232,20 @@ class GRVTStreamManager:
         """Maintains subscriptions."""
         while self._running:
             try:
-                 # Check connection to Legacy Endpoint
-                if not self.ws_client.is_endpoint_connected(GrvtWSEndpointType.MARKET_DATA):
-                    # logger.warning("Stream disconnected. Waiting for auto-reconnect...")
+                connected = self.ws_client.is_endpoint_connected(GrvtWSEndpointType.MARKET_DATA)
+                if not connected:
+                    self._market_data_connected = False
+                    self._subscribed_instruments.clear()
                     await asyncio.sleep(1)
                     continue
 
-                # Periodically re-send subscriptions to ensure they are active
-                for inst in self.active_instruments:
-                    await self._subscribe(inst)
-                    await asyncio.sleep(0.5)
-                
-                await asyncio.sleep(10) # 10s heartbeat for subscriptions
+                if not self._market_data_connected:
+                    self._market_data_connected = True
+                    for inst in self.active_instruments:
+                        await self._subscribe(inst)
+                        await asyncio.sleep(0.1)
+
+                await asyncio.sleep(10)
                 
             except Exception as e:
                 logger.error(f"Subscription Loop Error: {e}")
