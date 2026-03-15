@@ -127,13 +127,22 @@ class TradeLogger:
                 row = await cursor.fetchone()
                 return bool(row)
     async def get_all_open_trades(self) -> List[Dict[str, Any]]:
-        """Fetches all currently active/open trades."""
+        """Fetches the most recent active/open trade per pair."""
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             query = """
-                SELECT * FROM trades 
-                WHERE status IN ('OPEN', 'SUCCESS', 'COMPLETE', 'FILLED', 'UNWIND_PENDING', 'UNWIND_FAILED') 
-                ORDER BY timestamp DESC
+                SELECT t.*
+                FROM trades t
+                INNER JOIN (
+                    SELECT pair, MAX(timestamp) AS max_timestamp
+                    FROM trades
+                    WHERE status IN ('OPEN', 'SUCCESS', 'COMPLETE', 'FILLED', 'UNWIND_PENDING', 'UNWIND_FAILED')
+                    GROUP BY pair
+                ) latest
+                    ON t.pair = latest.pair
+                   AND t.timestamp = latest.max_timestamp
+                WHERE t.status IN ('OPEN', 'SUCCESS', 'COMPLETE', 'FILLED', 'UNWIND_PENDING', 'UNWIND_FAILED')
+                ORDER BY t.timestamp DESC
             """
             async with db.execute(query) as cursor:
                 rows = await cursor.fetchall()
