@@ -178,7 +178,15 @@ class GRVTClient:
             return resp.result.__dict__
         return {"error": str(resp)}
 
-    async def place_limit_order(self, instrument_name: str, side: str, size: str, price: str, post_only: bool = True) -> Dict[str, Any]:
+    async def place_limit_order(
+        self,
+        instrument_name: str,
+        side: str,
+        size: str,
+        price: str,
+        post_only: bool = True,
+        expiration_seconds: int = 3600,
+    ) -> Dict[str, Any]:
         """
         Places a limit order on GRVT.
         """
@@ -208,7 +216,7 @@ class GRVTClient:
                 s="",
                 v=0,
                 nonce=int(time.time() * 1000) % (2**32),
-                expiration=str(int(time.time() + 3600) * 10**9) # nanoseconds
+                expiration=str(int(time.time() + max(1, int(expiration_seconds))) * 10**9) # nanoseconds
             ),
             metadata=types.OrderMetadata(client_order_id=client_order_id)
         )
@@ -491,12 +499,14 @@ class GRVTClient:
                         price_str = str(round(price, 2))
                     
                     # Place order
+                    expiration_seconds = max(int(tier['timeout']) + 30, 60)
                     res = await self.place_limit_order(
                         instrument_name=instrument_name,
                         side=close_side,
                         size=str(size),
                         price=price_str,
-                        post_only=tier['post_only']
+                        post_only=tier['post_only'],
+                        expiration_seconds=expiration_seconds,
                     )
                     
                     if 'error' in res:
@@ -532,7 +542,7 @@ class GRVTClient:
                                 'tier_used': tier['name']
                             }
                         
-                        if order_status in ['CANCELLED', 'REJECTED']:
+                        if order_status in ['CANCELLED', 'REJECTED', 'EXPIRED']:
                             attempt_log['status'] = order_status
                             attempt_log['error'] = status.get('reject_reason', 'Unknown rejection')
                             break

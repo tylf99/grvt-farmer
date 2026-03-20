@@ -6,6 +6,9 @@ from typing import Optional, Dict, List, Any
 logger = logging.getLogger(__name__)
 
 class ExecutionManager:
+    HEDGE_OVERHEDGE_NOTIONAL_TOLERANCE_USD = 2.0
+    HEDGE_OVERHEDGE_NOTIONAL_TOLERANCE_PCT = 0.0005
+
     def __init__(self, grvt, ext, db, telegram):
         self.grvt = grvt
         self.ext = ext
@@ -24,6 +27,110 @@ class ExecutionManager:
         if self.log_callback:
             self.log_callback(msg)
         logger.info(msg)
+
+    def _resolve_hedge_size(
+        self,
+        exact_size: float,
+        step: float,
+        min_size: float,
+        ref_price: float,
+    ) -> Dict[str, Any]:
+        if exact_size <= 0:
+            return {
+                "size": 0.0,
+                "policy": "ZERO",
+                "exact_size": exact_size,
+                "floor_size": 0.0,
+                "ceil_size": 0.0,
+                "tolerance_usd": 0.0,
+                "overshoot_usd": 0.0,
+            }
+
+        if step <= 0:
+            return {
+                "size": exact_size,
+                "policy": "EXACT_NO_STEP",
+                "exact_size": exact_size,
+                "floor_size": exact_size,
+                "ceil_size": exact_size,
+                "tolerance_usd": 0.0,
+                "overshoot_usd": 0.0,
+            }
+
+        decimals = max(0, int(-math.log10(step))) if step < 1 else 0
+        floor_units = math.floor(exact_size / step)
+        ceil_units = math.ceil(exact_size / step)
+        floor_size = round(floor_units * step, decimals)
+        ceil_size = round(ceil_units * step, decimals)
+
+        if min_size > 0 and floor_size < min_size:
+            floor_size = 0.0
+        if min_size > 0 and ceil_size < min_size:
+            ceil_size = 0.0
+
+        tolerance_usd = min(
+            self.HEDGE_OVERHEDGE_NOTIONAL_TOLERANCE_USD,
+            abs(exact_size * ref_price) * self.HEDGE_OVERHEDGE_NOTIONAL_TOLERANCE_PCT,
+        )
+        if tolerance_usd <= 0:
+            tolerance_usd = self.HEDGE_OVERHEDGE_NOTIONAL_TOLERANCE_USD
+
+        candidates = []
+        if floor_size > 0:
+            candidates.append(("FLOOR", floor_size))
+        if ceil_size > 0 and ceil_size != floor_size:
+            candidates.append(("CEIL", ceil_size))
+
+        if not candidates:
+            return {
+                "size": 0.0,
+                "policy": "BELOW_MIN",
+                "exact_size": exact_size,
+                "floor_size": floor_size,
+                "ceil_size": ceil_size,
+                "tolerance_usd": tolerance_usd,
+                "overshoot_usd": 0.0,
+            }
+
+        best_policy = None
+        best_size = 0.0
+        best_error = float("inf")
+        overshoot_usd = 0.0
+        for policy, candidate_size in candidates:
+            error = abs(candidate_size - exact_size)
+            if policy == "CEIL":
+                candidate_overshoot = max(0.0, candidate_size - exact_size) * ref_price
+                if candidate_overshoot > tolerance_usd:
+                    continue
+                overshoot_usd = candidate_overshoot
+            if error < best_error:
+                best_error = error
+                best_policy = policy
+                best_size = candidate_size
+
+        if best_policy is None:
+            if floor_size <= 0:
+                return {
+                    "size": 0.0,
+                    "policy": "BELOW_MIN",
+                    "exact_size": exact_size,
+                    "floor_size": floor_size,
+                    "ceil_size": ceil_size,
+                    "tolerance_usd": tolerance_usd,
+                    "overshoot_usd": 0.0,
+                }
+            best_policy = "FLOOR_FORCED"
+            best_size = floor_size
+
+        return {
+            "size": best_size,
+            "policy": best_policy,
+            "exact_size": exact_size,
+            "floor_size": floor_size,
+            "ceil_size": ceil_size,
+            "tolerance_usd": tolerance_usd,
+            "overshoot_usd": overshoot_usd,
+        }
 
     async def _notify_trade_closed_early(
         self,
@@ -190,11 +297,19 @@ class ExecutionManager:
                             client_id=client_oid
                         )
                         hedge_side = "SELL" if side == "BUY" else "BUY"
-                        h_size = fill_delta
-                        if e_step > 0:
-                            h_size = round(h_size / e_step) * e_step
-                            e_decimals = max(0, int(-math.log10(e_step))) if e_step < 1 else 0
-                            h_size = round(h_size, e_decimals)
+                        sizing = self._resolve_hedge_size(
+                            exact_size=fill_delta,
+                            step=e_step,
+                            min_size=e_min,
+                            ref_price=float(limit_price),
+                        )
+                        h_size = sizing["size"]
+                        self._log(
+                            "  > Hedge sizing policy: "
+                            f"{sizing['policy']} | exact={sizing['exact_size']:.4f} "
+                            f"| floor={sizing['floor_size']:.4f} | ceil={sizing['ceil_size']:.4f} "
+                            f"| chosen={h_size:.4f}"
+                        )
                         
                         if h_size < e_min:
                             self._log(f"  > Hedge size {h_size} too small (Step: {e_step}, Min: {e_min})")
@@ -230,13 +345,33 @@ class ExecutionManager:
                             else:
                                 # If even after all tiers it didn't fully fill
                                 actual_fill = res_e.get('filled_size', 0)
+                                failure_reason = res_e.get('reason', 'UNKNOWN')
+                                diagnostics = res_e.get('diagnostics')
+                                suggested_fix = res_e.get('suggested_fix')
+                                last_error = res_e.get('last_error')
+                                accepted_orders = (diagnostics or {}).get('accepted_orders')
+                                detail_lines = [
+                                    f"🚨 **CRITICAL HEDGE FAILURE**: {asset}",
+                                    f"Target: {h_size:.4f} | Filled: {actual_fill:.4f}",
+                                    f"Reason: {failure_reason}",
+                                ]
+                                if accepted_orders == 0:
+                                    detail_lines.append("Extended accepted 0 hedge orders.")
+                                if last_error:
+                                    detail_lines.append(f"Last Error: {last_error}")
+                                detail_lines.append("REMAINING POSITION IS NAKED!")
+                                if suggested_fix:
+                                    detail_lines.append(suggested_fix)
+                                detail_lines.append(f"Use `/close_force {asset.lower()}` to flush.")
                                 await self.telegram.send_message(
-                                    f"🚨 **CRITICAL HEDGE FAILURE**: {asset}\n"
-                                    f"Target: {h_size:.4f} | Filled: {actual_fill:.4f}\n"
-                                    f"REMAINING POSITION IS NAKED!\n\n"
-                                    f"Use `/close_force {asset.lower()}` to flush."
+                                    "\n".join(detail_lines)
                                 )
-                                await self.db.update_trade_status(trade_id, "FAILED_HEDGE")
+                                await self.db.update_trade_status(
+                                    trade_id,
+                                    "FAILED_HEDGE",
+                                    error_message=failure_reason,
+                                    diagnostics=diagnostics,
+                                )
                                 # Fix: Always update filled_size to prevent tight-loop retries on the same delta.
                                 # Even if the hedge failed, we move the pointer forward to capture next fills.
                                 filled_size = current_filled 
@@ -274,6 +409,7 @@ class ExecutionManager:
         Uses close_position_smart for intelligent fill verification.
         (Reverted to Sequential Logic for Safety)
         """
+        trade_id = None
         try:
             mode_str = "FORCE" if force_slippage else ("MAKER" if maker_mode else "MARKET")
             self._log(f"🚨 INITIATING {mode_str} UNWIND FOR: {target_asset}")
@@ -346,7 +482,12 @@ class ExecutionManager:
             
             # Handle circuit breaker
             if circuit_breaker_triggered:
-                await self.db.update_trade_status(trade_id, "CIRCUIT_BREAKER")
+                await self.db.update_trade_status(
+                    trade_id,
+                    "CIRCUIT_BREAKER",
+                    error_message="UNWIND_CIRCUIT_BREAKER",
+                    diagnostics={"legs": diagnostics_all},
+                )
                 
                 # Build actionable alert
                 diag_summary = "\n".join([
@@ -381,4 +522,10 @@ class ExecutionManager:
             }
         except Exception as e:
             self._log(f"❌ Unwind Logic Failed: {e}")
+            if trade_id is not None:
+                await self.db.update_trade_status(
+                    trade_id,
+                    "UNWIND_FAILED",
+                    error_message=str(e),
+                )
             return None

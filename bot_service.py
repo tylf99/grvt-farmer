@@ -3,6 +3,7 @@ import logging
 import signal
 import sys
 import os
+import re
 from contextlib import suppress
 from datetime import datetime
 
@@ -19,6 +20,34 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)]
 )
 logger = logging.getLogger("DNAF_Service")
+
+
+class SensitiveDataFilter(logging.Filter):
+    PATTERNS = [
+        (re.compile(r"(api_key['\"]?\s*[:=]\s*['\"]?)([^'\",}\s]+)", re.IGNORECASE), r"\1[REDACTED]"),
+        (re.compile(r"(gravity=)([^;'\"]+)", re.IGNORECASE), r"\1[REDACTED]"),
+        (re.compile(r"(gravity=')([^']+)(')", re.IGNORECASE), r"\1[REDACTED]\3"),
+        (re.compile(r"(cookie_header=')([^']+)(')", re.IGNORECASE), r"\1[REDACTED]\3"),
+        (re.compile(r"(grvt_cookie=<Morsel:\s*gravity=)([^;>\s]+)", re.IGNORECASE), r"\1[REDACTED]"),
+        (re.compile(r"(return_value\.cookies=<SimpleCookie:\s*gravity=')([^']+)('>)", re.IGNORECASE), r"\1[REDACTED]\3"),
+    ]
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            redacted = rendered
+            for pattern, replacement in self.PATTERNS:
+                redacted = pattern.sub(replacement, redacted)
+            if redacted != rendered:
+                record.msg = redacted
+                record.args = ()
+        except Exception:
+            pass
+        return True
+
+
+for handler in logging.getLogger().handlers:
+    handler.addFilter(SensitiveDataFilter())
 
 class DNAFService:
     def __init__(self, env: str = "mainnet"):

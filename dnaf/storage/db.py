@@ -1,4 +1,5 @@
 import aiosqlite
+import json
 from typing import Optional, List, Dict, Any
 from dnaf.config import settings
 
@@ -24,7 +25,9 @@ class TradeLogger:
                     closed_at DATETIME,
                     hold_duration INTEGER,
                     grvt_client_id TEXT,
-                    notified_24h BOOLEAN DEFAULT 0
+                    notified_24h BOOLEAN DEFAULT 0,
+                    error_message TEXT,
+                    diagnostics TEXT
                 )
             """)
             await db.execute("""
@@ -44,13 +47,36 @@ class TradeLogger:
                 await db.execute("ALTER TABLE trades ADD COLUMN notified_24h BOOLEAN DEFAULT 0")
             except Exception:
                 pass
+            try:
+                await db.execute("ALTER TABLE trades ADD COLUMN error_message TEXT")
+            except Exception:
+                pass
+            try:
+                await db.execute("ALTER TABLE trades ADD COLUMN diagnostics TEXT")
+            except Exception:
+                pass
             await db.execute("""
                 DELETE FROM alerted_fills
                 WHERE trade_timestamp < strftime('%s', 'now') - 86400
             """)
             await db.commit()
 
-    async def log_trade(self, pair: str, grvt_id: str, ext_id: str, side: str, size: float, p_grvt: float, p_ext: float, delta: float, status: str, client_id: Optional[str] = None):
+    async def log_trade(
+        self,
+        pair: str,
+        grvt_id: str,
+        ext_id: str,
+        side: str,
+        size: float,
+        p_grvt: float,
+        p_ext: float,
+        delta: float,
+        status: str,
+        client_id: Optional[str] = None,
+        error_message: Optional[str] = None,
+        diagnostics: Optional[Dict[str, Any]] = None,
+    ):
+        diagnostics_json = json.dumps(diagnostics) if diagnostics is not None else None
         async with aiosqlite.connect(self.db_path) as db:
             # Check if this is an upgrade of a PRECLAIM_LOCK (check both IDs)
             query = "SELECT id FROM trades WHERE (grvt_order_id = ? OR (grvt_client_id = ? AND grvt_client_id IS NOT NULL)) AND status = 'PRECLAIM_LOCK'"
@@ -61,29 +87,49 @@ class TradeLogger:
                 trade_id = row[0]
                 await db.execute("""
                     UPDATE trades 
-                    SET pair=?, grvt_order_id=?, ext_order_id=?, side=?, size=?, price_grvt=?, price_ext=?, net_delta=?, status=?, grvt_client_id=?
+                    SET pair=?, grvt_order_id=?, ext_order_id=?, side=?, size=?, price_grvt=?, price_ext=?, net_delta=?, status=?, grvt_client_id=?, error_message=?, diagnostics=?
                     WHERE id=?
-                """, (pair, grvt_id, ext_id, side, size, p_grvt, p_ext, delta, status, client_id, trade_id))
+                """, (pair, grvt_id, ext_id, side, size, p_grvt, p_ext, delta, status, client_id, error_message, diagnostics_json, trade_id))
                 await db.commit()
                 return trade_id
             
             # Standard INSERT for new trades or initial locks
             await db.execute("""
-                INSERT INTO trades (pair, grvt_order_id, ext_order_id, side, size, price_grvt, price_ext, net_delta, status, grvt_client_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (pair, grvt_id, ext_id, side, size, p_grvt, p_ext, delta, status, client_id))
+                INSERT INTO trades (pair, grvt_order_id, ext_order_id, side, size, price_grvt, price_ext, net_delta, status, grvt_client_id, error_message, diagnostics)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (pair, grvt_id, ext_id, side, size, p_grvt, p_ext, delta, status, client_id, error_message, diagnostics_json))
             await db.commit()
             # Return the last inserted row ID for later updates
             cursor = await db.execute("SELECT last_insert_rowid()")
             last_row = await cursor.fetchone()
             return last_row[0] if last_row else None
 
-    async def update_trade_status(self, trade_id: int, status: str, ext_order_id: Optional[str] = None):
+    async def update_trade_status(
+        self,
+        trade_id: int,
+        status: str,
+        ext_order_id: Optional[str] = None,
+        error_message: Optional[str] = None,
+        diagnostics: Optional[Dict[str, Any]] = None,
+    ):
+        diagnostics_json = json.dumps(diagnostics) if diagnostics is not None else None
         async with aiosqlite.connect(self.db_path) as db:
-            if ext_order_id:
-                await db.execute("UPDATE trades SET status = ?, ext_order_id = ? WHERE id = ?", (status, ext_order_id, trade_id))
-            else:
-                await db.execute("UPDATE trades SET status = ? WHERE id = ?", (status, trade_id))
+            fields = ["status = ?"]
+            params: List[Any] = [status]
+            if ext_order_id is not None:
+                fields.append("ext_order_id = ?")
+                params.append(ext_order_id)
+            if error_message is not None:
+                fields.append("error_message = ?")
+                params.append(error_message)
+            if diagnostics is not None:
+                fields.append("diagnostics = ?")
+                params.append(diagnostics_json)
+            params.append(trade_id)
+            await db.execute(
+                f"UPDATE trades SET {', '.join(fields)} WHERE id = ?",
+                params,
+            )
             await db.commit()
 
     async def update_trade_size(self, trade_id: int, size: float):

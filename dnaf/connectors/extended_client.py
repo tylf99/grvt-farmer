@@ -1,9 +1,11 @@
 import httpx
 import logging
 import asyncio
+import json
 import time
 from typing import List, Dict, Any, Optional
 from decimal import Decimal
+import aiohttp
 from fast_stark_crypto import get_public_key
 from x10.perpetual.trading_client.trading_client import PerpetualTradingClient
 from x10.perpetual.accounts import StarkPerpetualAccount
@@ -44,6 +46,92 @@ class ExtendedClient:
         self.markets_dict: Dict[str, Any] = {}
         self.markets_cache_time: float = 0
         self.MARKETS_CACHE_TTL: int = 60 # 60 seconds
+
+    def get_account_stream_url(self) -> str:
+        if self.auth.env == "testnet":
+            return "wss://starknet.sepolia.extended.exchange/stream.extended.exchange/v1/account"
+        return "wss://api.starknet.extended.exchange/stream.extended.exchange/v1/account"
+
+    async def stream_account_updates(self, handler):
+        """
+        Subscribe to Extended private account updates and forward each decoded
+        websocket payload to the provided async handler.
+        """
+        headers = self.auth.get_auth_headers()
+        timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=45)
+
+        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+            async with session.ws_connect(
+                self.get_account_stream_url(),
+                heartbeat=15,
+                autoping=True,
+            ) as ws:
+                logger.info("✅ Extended account websocket connected.")
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        payload = json.loads(msg.data)
+                        await handler(payload)
+                    elif msg.type == aiohttp.WSMsgType.ERROR:
+                        raise RuntimeError(f"Extended account websocket error: {ws.exception()}")
+                    elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
+                        break
+
+    def _summarize_smart_order_failure(
+        self,
+        market_name: str,
+        accepted_orders: int,
+        total_filled: Decimal,
+        remaining_size: Decimal,
+        diagnostics: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        last_error = next(
+            (attempt.get("error") for attempt in reversed(diagnostics["attempts"]) if attempt.get("error")),
+            None,
+        )
+
+        if accepted_orders == 0:
+            return {
+                "reason": "ORDER_NOT_ACCEPTED",
+                "action": "CHECK_EXTENDED_API",
+                "suggested_fix": (
+                    f"Extended rejected every hedge attempt for {market_name} before any order was accepted. "
+                    "Check exchange health, account permissions, and margin."
+                ),
+                "final_state": "ORDER_NOT_ACCEPTED",
+                "last_error": last_error,
+            }
+
+        if total_filled <= Decimal("0"):
+            return {
+                "reason": "ZERO_FILL_ALL_TIERS",
+                "action": "HUMAN_REQUIRED",
+                "suggested_fix": (
+                    f"Extended accepted hedge orders for {market_name} but none filled before cancel/expiry. "
+                    "Use /close_force if exposure remains."
+                ),
+                "final_state": "ZERO_FILL",
+                "last_error": last_error,
+            }
+
+        if remaining_size > Decimal("0"):
+            return {
+                "reason": "PARTIAL_FILL_ALL_TIERS",
+                "action": "HUMAN_REQUIRED",
+                "suggested_fix": (
+                    f"Extended partially hedged {market_name} but left a remainder. "
+                    "Use /close_force if exposure remains."
+                ),
+                "final_state": "PARTIAL_FILL",
+                "last_error": last_error,
+            }
+
+        return {
+            "reason": "COMPLETE",
+            "action": "NONE",
+            "suggested_fix": "",
+            "final_state": "COMPLETE",
+            "last_error": last_error,
+        }
 
     async def _reconcile_terminal_fill(
         self,
@@ -274,6 +362,7 @@ class ExtendedClient:
         remaining_size = Decimal(str(size))
         total_filled = Decimal("0")
         last_order_id = "unknown"
+        accepted_orders = 0
 
         await self._ensure_markets()
         market = self.markets_dict.get(market_name)
@@ -351,12 +440,15 @@ class ExtendedClient:
                 
                 if hasattr(resp, "status") and resp.status != "OK":
                     attempt_log['error'] = str(getattr(resp, "error", resp))
+                    attempt_log['placement_status'] = getattr(resp, "status", "ERROR")
                     diagnostics['attempts'].append(attempt_log)
                     continue
 
                 order_data = resp.data
                 order_id = getattr(order_data, 'id', 'unknown')
                 last_order_id = order_id
+                accepted_orders += 1
+                attempt_log['order_id'] = order_id
                 logger.info(f"Extended order placed: {order_id}")
                 
                 # Poll for fill - track cumulative fill from order status
@@ -398,9 +490,12 @@ class ExtendedClient:
                                 }
                             
                             if status_str in ['CANCELLED', 'EXPIRED', 'REJECTED']:
+                                attempt_log['terminal_status'] = status_str
+                                attempt_log['status_reason'] = getattr(order_status, 'status_reason', None)
                                 break
                                 
                     except Exception as poll_err:
+                        attempt_log['last_poll_error'] = str(poll_err)
                         logger.warning(f"Poll error: {poll_err}")
                 
                 # Cancel if still open after timeout
@@ -415,6 +510,8 @@ class ExtendedClient:
                     final_resp = await self.sdk_client.account.get_order_by_id(order_id)
                     if final_resp and final_resp.data:
                         order_filled = Decimal(str(getattr(final_resp.data, 'filled_amount_of_synthetic', 0)))
+                        attempt_log['final_status'] = getattr(final_resp.data, 'status', None)
+                        attempt_log['final_status_reason'] = getattr(final_resp.data, 'status_reason', None)
                 except:
                     pass
                 
@@ -442,7 +539,17 @@ class ExtendedClient:
                 await asyncio.sleep(1)
 
         # Circuit breaker
-        diagnostics['final_state'] = 'CIRCUIT_BREAKER'
+        summary = self._summarize_smart_order_failure(
+            market_name=market_name,
+            accepted_orders=accepted_orders,
+            total_filled=total_filled,
+            remaining_size=remaining_size,
+            diagnostics=diagnostics,
+        )
+        diagnostics['final_state'] = summary['final_state']
+        diagnostics['accepted_orders'] = accepted_orders
+        diagnostics['total_filled'] = float(total_filled)
+        diagnostics['remaining_size'] = float(remaining_size)
         asset = market_name.split('-')[0].lower()
         
         return {
@@ -450,10 +557,11 @@ class ExtendedClient:
             'order_id': last_order_id,
             'filled_size': float(total_filled),
             'remaining_size': float(remaining_size),
-            'reason': 'ALL_TIERS_EXHAUSTED' if remaining_size > 0 else 'COMPLETE',
+            'reason': summary['reason'],
             'diagnostics': diagnostics,
-            'action': 'HUMAN_REQUIRED' if remaining_size > 0 else 'NONE',
-            'suggested_fix': f"Extended orders not filling after all tiers. Use /close_force {asset} with higher slippage."
+            'action': summary['action'],
+            'suggested_fix': summary['suggested_fix'] or f"Use /close_force {asset} if exposure remains.",
+            'last_error': summary['last_error'],
         }
 
     async def execute_hybrid_market_order(self, market_name: str, side: str, size: float) -> Dict[str, Any]:
@@ -631,6 +739,48 @@ class ExtendedClient:
         if market and hasattr(market, "trading_config"):
             return int(market.trading_config.max_leverage)
         return 10
+
+    async def get_current_leverage(self, market_name: str) -> Optional[int]:
+        """
+        Returns the currently configured leverage for a market.
+        """
+        resp = await self.sdk_client.account.get_leverage(market_names=[market_name])
+        data = resp.data if resp and getattr(resp, "data", None) else []
+        for item in data:
+            market = getattr(item, "market", None) or item.get("market")
+            if market == market_name:
+                leverage = getattr(item, "leverage", None)
+                if leverage is None and isinstance(item, dict):
+                    leverage = item.get("leverage")
+                return int(Decimal(str(leverage)))
+        return None
+
+    async def update_leverage(self, market_name: str, leverage: int) -> Dict[str, Any]:
+        """
+        Updates leverage for a single Extended market.
+        """
+        resp = await self.sdk_client.account.update_leverage(
+            market_name=market_name,
+            leverage=Decimal(str(leverage)),
+        )
+        if hasattr(resp, "status") and resp.status != "OK":
+            error_msg = getattr(resp, "error", str(resp))
+            raise RuntimeError(f"Extended leverage update failed: {error_msg}")
+
+        data = getattr(resp, "data", None)
+        if data is None:
+            return {"market": market_name, "leverage": leverage}
+
+        if hasattr(data, "__dict__"):
+            payload = dict(data.__dict__)
+        elif isinstance(data, dict):
+            payload = dict(data)
+        else:
+            payload = {"raw": str(data)}
+
+        payload.setdefault("market", market_name)
+        payload.setdefault("leverage", leverage)
+        return payload
 
     async def close_position(self, market_name: str, size: float, side: str) -> Dict[str, Any]:
         """

@@ -10,11 +10,17 @@ from dnaf.connectors.extended_client import ExtendedClient
 from dnaf.storage.db import TradeLogger
 from dnaf.strategy.optimizer import MarketOptimizer
 from dnaf.core.scheduler import WeeklyScheduler
+from dnaf.reports.farm_metrics import collect_farm_metrics
 
 import time
 from typing import Dict, Any, Set, List
 
 logger = logging.getLogger(__name__)
+
+GRVT_POINT_FLOOR_USD = 25.0
+EXT_POINT_FLOOR_USD = 2.0
+BUFFER_CAUTION_THRESHOLD_PCT = 45.0
+BUFFER_CRITICAL_THRESHOLD_PCT = 35.0
 
 class RiskConsolidator:
     """
@@ -46,6 +52,11 @@ class RiskConsolidator:
         self.log_callback = None
         self._running = False
         self._tasks: List[asyncio.Task] = []
+        self.last_binding_platform: str | None = None
+        self._farm_metrics_cache: Dict[str, Any] | None = None
+        self._farm_metrics_cache_ts: float = 0.0
+        self._grvt_fill_ws_subscribed = False
+        self._ext_fill_ws_connected = False
 
     def set_logger(self, callback):
         self.log_callback = callback
@@ -65,12 +76,15 @@ class RiskConsolidator:
         self._log("🛡️ Performing Startup Risk Audit...")
         self.seen_fill_ids = set(await self.db.get_recent_alerted_fill_ids(self.startup_ts))
         await self.shadow.audit_delta_neutrality()
+        await self._ensure_grvt_fill_stream()
 
         self._tasks = [
             asyncio.create_task(self.shadow.run_loop(interval=10)),
             asyncio.create_task(self.reconciler.run_loop(interval=3600)),
             asyncio.create_task(self.risk_sentinel_loop(interval=5)),
+            asyncio.create_task(self.proactive_alert_loop(interval=300)),
             asyncio.create_task(self.scheduler_loop(interval=3600)),
+            asyncio.create_task(self.ext_fill_stream_loop()),
             asyncio.create_task(self.fill_monitor_loop(interval=30)),
             asyncio.create_task(self.pair_closure_loop(interval=600)),  # Check every 10 mins
             asyncio.create_task(self.age_monitor_loop(interval=300)),   # Check every 5 mins
@@ -81,8 +95,32 @@ class RiskConsolidator:
         finally:
             self._tasks = []
 
+    async def _ensure_grvt_fill_stream(self):
+        if self._grvt_fill_ws_subscribed:
+            return
+        try:
+            from pysdk.grvt_ccxt_env import GrvtWSEndpointType
+
+            await self.grvt.stream_manager.start_private()
+            await self.grvt.stream_manager.ws_client.subscribe(
+                "fill",
+                self._on_grvt_fill_ws,
+                ws_end_point_type=GrvtWSEndpointType.TRADE_DATA,
+                params={},
+            )
+            self._grvt_fill_ws_subscribed = True
+            self._log("✅ GRVT fill websocket alerts armed.")
+        except Exception as e:
+            logger.warning(f"GRVT fill websocket subscribe failed, falling back to polling only: {e}")
+
+    async def _on_grvt_fill_ws(self, msg: Any):
+        data = msg.get("data") or msg.get("feed") or msg
+        await self._process_fill_alert("GRVT", data)
+
     async def stop(self):
         self._running = False
+        self._grvt_fill_ws_subscribed = False
+        self._ext_fill_ws_connected = False
         for task in self._tasks:
             task.cancel()
         if self._tasks:
@@ -112,12 +150,13 @@ class RiskConsolidator:
                     logger.warning(f"GRVT Fill Poll Error: {e}")
 
                 # 2. Check EXT Trades
-                try:
-                    trades = await self.ext.get_trades(limit=5)
-                    for t in trades:
-                        await self._process_fill_alert("EXT", t)
-                except Exception as e:
-                    logger.warning(f"EXT Trade Poll Error: {e}")
+                if not self._ext_fill_ws_connected:
+                    try:
+                        trades = await self.ext.get_trades(limit=5)
+                        for t in trades:
+                            await self._process_fill_alert("EXT", t)
+                    except Exception as e:
+                        logger.warning(f"EXT Trade Poll Error: {e}")
                     
             except Exception as e:
                 logger.error(f"Fill Monitor Loop Error: {e}")
@@ -131,13 +170,21 @@ class RiskConsolidator:
         try:
             # Normalize ID and TS
             if platform == "GRVT":
-                trade_id = str(fill.trade_id)
-                # event_time is ns
-                ts = int(fill.event_time) / 1_000_000_000
-                pair = fill.instrument
-                side = "BUY" if fill.is_buyer else "SELL"
-                size = float(fill.size or 0)
-                price = float(fill.price or 0)
+                if isinstance(fill, dict):
+                    trade_id = str(fill.get("trade_id") or fill.get("id") or "")
+                    ts = int(fill.get("event_time", 0)) / 1_000_000_000
+                    pair = fill.get("instrument", "Unknown")
+                    side = "BUY" if fill.get("is_buyer") else "SELL"
+                    size = float(fill.get("size", 0) or 0)
+                    price = float(fill.get("price", 0) or 0)
+                else:
+                    trade_id = str(fill.trade_id)
+                    # event_time is ns
+                    ts = int(fill.event_time) / 1_000_000_000
+                    pair = fill.instrument
+                    side = "BUY" if fill.is_buyer else "SELL"
+                    size = float(fill.size or 0)
+                    price = float(fill.price or 0)
             else: # EXT
                 # dict or object
                 if isinstance(fill, dict):
@@ -190,6 +237,35 @@ class RiskConsolidator:
 
         except Exception as e:
             logger.error(f"Fill Alert Processing Error: {e}")
+
+    async def ext_fill_stream_loop(self):
+        """
+        Keeps a private Extended account websocket alive and routes TRADE
+        updates into the same dedupe/alert pipeline used by polling.
+        """
+        while self._running:
+            try:
+                self._ext_fill_ws_connected = False
+                await self.ext.stream_account_updates(self._on_ext_account_ws)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"EXT fill websocket error, falling back to polling: {e}")
+            finally:
+                self._ext_fill_ws_connected = False
+
+            if self._running:
+                await asyncio.sleep(2)
+
+    async def _on_ext_account_ws(self, msg: Any):
+        if not isinstance(msg, dict):
+            return
+
+        self._ext_fill_ws_connected = True
+        data = msg.get("data") or {}
+        trades = data.get("trades") or []
+        for trade in trades:
+            await self._process_fill_alert("EXT", trade)
 
     async def risk_sentinel_loop(self, interval: int = 5):
         """
@@ -258,6 +334,130 @@ class RiskConsolidator:
             "status": audit.get("status", "OK"),
             "active_alerts": list(self.active_alerts)
         }
+
+    async def _get_live_risk_snapshot(self) -> Dict[str, Any]:
+        grvt_summary, ext_balance, ext_pos_resp = await asyncio.gather(
+            self.grvt.get_account_summary(),
+            self.ext.get_balances(),
+            self.ext.get_positions(),
+        )
+
+        ext_positions = ext_pos_resp.get("positions", []) if isinstance(ext_pos_resp, dict) else []
+        grvt_equity = float(grvt_summary.get("total_equity") or 0)
+        ext_equity = float(ext_balance.get("total_equity") or 0)
+        grvt_maint = float(grvt_summary.get("maintenance_margin") or 0)
+        grvt_buffer_pct = ((grvt_equity - grvt_maint) / grvt_equity * 100) if grvt_equity > 0 else 0.0
+
+        ext_margin_ratio = float(ext_balance.get("data", {}).get("margin_ratio", 0) or 0)
+        ext_buffer_pct = max(0.0, (1.0 - ext_margin_ratio) * 100)
+
+        weakest_ext_distance = None
+        for pos in ext_positions:
+            liq_price = float(pos.get("liquidation_price", 0) or 0)
+            mark_price = float(pos.get("mark_price", 0) or 0)
+            if liq_price <= 0 or mark_price <= 0:
+                continue
+            distance_pct = abs(mark_price - liq_price) / mark_price * 100
+            if weakest_ext_distance is None or distance_pct < weakest_ext_distance:
+                weakest_ext_distance = distance_pct
+
+        weakest_platform = "GRVT" if grvt_buffer_pct <= ext_buffer_pct else "EXT"
+        weakest_buffer_pct = min(grvt_buffer_pct, ext_buffer_pct)
+        return {
+            "grvt_equity": grvt_equity,
+            "ext_equity": ext_equity,
+            "grvt_buffer_pct": grvt_buffer_pct,
+            "ext_buffer_pct": ext_buffer_pct,
+            "weakest_platform": weakest_platform,
+            "weakest_buffer_pct": weakest_buffer_pct,
+            "weakest_ext_distance_pct": weakest_ext_distance,
+        }
+
+    async def proactive_alert_loop(self, interval: int = 300):
+        while self._running:
+            try:
+                risk = await self._get_live_risk_snapshot()
+                weakest_platform = risk["weakest_platform"]
+                weakest_buffer_pct = risk["weakest_buffer_pct"]
+
+                if self.last_binding_platform and weakest_platform != self.last_binding_platform:
+                    await self.telegram.send_message(
+                        f"🧭 **Binding Risk Side Changed**\n"
+                        f"Now constrained by `{weakest_platform}`.\n"
+                        f"Weakest buffer: `{weakest_buffer_pct:.1f}%`"
+                    )
+                self.last_binding_platform = weakest_platform
+
+                if weakest_buffer_pct < BUFFER_CRITICAL_THRESHOLD_PCT:
+                    if "WEAK_BUFFER_CRITICAL" not in self.active_alerts:
+                        self.active_alerts.add("WEAK_BUFFER_CRITICAL")
+                        self.active_alerts.discard("WEAK_BUFFER_CAUTION")
+                        await self.telegram.send_message(
+                            f"🚨 **DO NOT ADD**\n"
+                            f"Weakest platform: `{weakest_platform}`\n"
+                            f"Weakest buffer: `{weakest_buffer_pct:.1f}%`"
+                        )
+                elif weakest_buffer_pct < BUFFER_CAUTION_THRESHOLD_PCT:
+                    self.active_alerts.discard("WEAK_BUFFER_CRITICAL")
+                    if "WEAK_BUFFER_CAUTION" not in self.active_alerts:
+                        self.active_alerts.add("WEAK_BUFFER_CAUTION")
+                        await self.telegram.send_message(
+                            f"⚠️ **Risk Tightening**\n"
+                            f"Weakest platform: `{weakest_platform}`\n"
+                            f"Weakest buffer: `{weakest_buffer_pct:.1f}%`\n"
+                            f"Add size carefully."
+                        )
+                else:
+                    recovered = (
+                        "WEAK_BUFFER_CRITICAL" in self.active_alerts
+                        or "WEAK_BUFFER_CAUTION" in self.active_alerts
+                    )
+                    self.active_alerts.discard("WEAK_BUFFER_CRITICAL")
+                    self.active_alerts.discard("WEAK_BUFFER_CAUTION")
+                    if recovered:
+                        await self.telegram.send_message(
+                            f"✅ **Risk Buffer Recovered**\n"
+                            f"Weakest platform: `{weakest_platform}`\n"
+                            f"Weakest buffer: `{weakest_buffer_pct:.1f}%`"
+                        )
+
+                report = await self._get_cached_farm_metrics(ttl_seconds=1800)
+                latest = report["latest"]
+                min_reward_value = (latest["grvt"]["points"] * GRVT_POINT_FLOOR_USD) + (latest["ext"]["points"] * EXT_POINT_FLOOR_USD)
+                net_floor = latest["combined_pnl"] + min_reward_value
+
+                if net_floor < 0:
+                    if "REWARD_FLOOR_NEGATIVE" not in self.active_alerts:
+                        self.active_alerts.add("REWARD_FLOOR_NEGATIVE")
+                        await self.telegram.send_message(
+                            f"📉 **Reward Floor Negative**\n"
+                            f"Week: `{latest['week']}`\n"
+                            f"Combined PnL: `${latest['combined_pnl']:+.2f}`\n"
+                            f"Min reward floor: `${min_reward_value:.2f}`\n"
+                            f"Net floor: `${net_floor:+.2f}`"
+                        )
+                else:
+                    if "REWARD_FLOOR_NEGATIVE" in self.active_alerts:
+                        self.active_alerts.discard("REWARD_FLOOR_NEGATIVE")
+                        await self.telegram.send_message(
+                            f"📈 **Reward Floor Recovered**\n"
+                            f"Week: `{latest['week']}`\n"
+                            f"Net floor: `${net_floor:+.2f}`"
+                        )
+            except Exception as e:
+                logger.error(f"Proactive Alert Loop Error: {e}")
+
+            await asyncio.sleep(interval)
+
+    async def _get_cached_farm_metrics(self, ttl_seconds: int = 1800) -> Dict[str, Any]:
+        now = time.time()
+        if self._farm_metrics_cache and (now - self._farm_metrics_cache_ts) < ttl_seconds:
+            return self._farm_metrics_cache
+
+        report = await collect_farm_metrics(self.grvt, self.ext, include_partial=True)
+        self._farm_metrics_cache = report
+        self._farm_metrics_cache_ts = now
+        return report
 
     async def scheduler_loop(self, interval: int = 3600):
         """Background loop for scheduled alerts (e.g., Tuesday Reset)."""
