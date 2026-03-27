@@ -45,7 +45,11 @@ class ExtendedClient:
         
         self.markets_dict: Dict[str, Any] = {}
         self.markets_cache_time: float = 0
+        self.market_refresh_times: Dict[str, float] = {}
         self.MARKETS_CACHE_TTL: int = 60 # 60 seconds
+        self.EXECUTION_MARKET_FRESHNESS_TTL: float = 0.5
+        self._market_refresh_lock = asyncio.Lock()
+        self._market_refresh_task: Optional[asyncio.Task] = None
 
     def get_account_stream_url(self) -> str:
         if self.auth.env == "testnet":
@@ -205,14 +209,67 @@ class ExtendedClient:
             except Exception as e:
                 logger.error(f"🛠 Vault Discovery Warning (Safe to ignore if signature works): {e}")
 
-            # 2. Fetch markets
+        # 2. Fetch markets
+        now = time.time()
+        if not self.markets_dict or (now - self.markets_cache_time > self.MARKETS_CACHE_TTL):
+            refresh_task = await self._ensure_market_refresh_task()
+            await refresh_task
+
+    async def _refresh_markets_snapshot(self) -> Dict[str, Any]:
+        resp = await self.sdk_client.markets_info.get_markets()
+        if resp and resp.data:
             now = time.time()
-            if not self.markets_dict or (now - self.markets_cache_time > self.MARKETS_CACHE_TTL):
-                resp = await self.sdk_client.markets_info.get_markets()
-                if resp and resp.data:
-                    self.markets_dict = {m.name: m for m in resp.data}
-                    self.markets_cache_time = now
-                    logger.debug(f"🔄 Extended market data cached ({len(self.markets_dict)} markets)")
+            refreshed_markets = {m.name: m for m in resp.data}
+            self.markets_dict.update(refreshed_markets)
+            self.market_refresh_times.update({name: now for name in refreshed_markets})
+            self.markets_cache_time = now
+            logger.debug(
+                f"🔄 Extended market snapshot refreshed ({len(refreshed_markets)} updates, {len(self.markets_dict)} cached)"
+            )
+        return self.markets_dict
+
+    async def _ensure_market_refresh_task(self) -> asyncio.Task:
+        task = self._market_refresh_task
+        if task and not task.done():
+            return task
+
+        async with self._market_refresh_lock:
+            task = self._market_refresh_task
+            if task and not task.done():
+                return task
+
+            task = asyncio.create_task(self._refresh_markets_snapshot())
+            self._market_refresh_task = task
+
+            def _clear_refresh_task(done_task: asyncio.Task) -> None:
+                if self._market_refresh_task is done_task:
+                    self._market_refresh_task = None
+
+            task.add_done_callback(_clear_refresh_task)
+            return task
+
+    async def _get_execution_market(
+        self,
+        market_name: str,
+        freshness_ttl: Optional[float] = None,
+    ) -> Optional[Any]:
+        await self._ensure_markets()
+        ttl = self.EXECUTION_MARKET_FRESHNESS_TTL if freshness_ttl is None else max(0.0, freshness_ttl)
+        now = time.time()
+        cached_market = self.markets_dict.get(market_name)
+        market_refresh_time = self.market_refresh_times.get(market_name, 0.0)
+        if cached_market and (now - market_refresh_time) <= ttl:
+            logger.debug(f"Extended execution market cache hit for {market_name}")
+            return cached_market
+
+        refresh_task = await self._ensure_market_refresh_task()
+        if cached_market is not None:
+            logger.debug(f"Extended execution market stale-cache fallback for {market_name}")
+            return cached_market
+
+        logger.debug(f"Extended execution market awaiting refresh for {market_name}")
+        refreshed = await refresh_task
+        return refreshed.get(market_name)
 
     async def get_markets(self) -> List[Any]:
         """
@@ -391,12 +448,9 @@ class ExtendedClient:
             attempt_log = {'tier': tier['name'], 'target_size': float(remaining_size), 'error': None}
             
             try:
-                # [FIX] STALE PRICE CACHE (60s -> 0s)
-                # Call the SDK directly to bypass self.markets_dict TTL of 60 seconds.
-                # During volatility, 60s-stale prices cause Limit Orders to land too far from the book.
-                fresh_market_resp = await self.sdk_client.markets_info.get_markets()
-                fresh_markets = {m.name: m for m in fresh_market_resp.data} if fresh_market_resp.data else {}
-                fresh_market = fresh_markets.get(market_name, market) # Fallback to cached if fresh fails
+                # Use a shared short-lived fresh snapshot so concurrent hedges do not
+                # all refetch the full market list independently.
+                fresh_market = await self._get_execution_market(market_name, freshness_ttl=0.5) or market
                 mark_price = fresh_market.market_stats.mark_price
                 
                 # Apply aggressive slippage
