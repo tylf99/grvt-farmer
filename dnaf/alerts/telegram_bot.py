@@ -7,6 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Optional, Dict, List, Any
 from dnaf.config import settings
+from dnaf.ops.watchdog_health import collect_watchdog_health, format_watchdog_health
 from dnaf.reports.farm_metrics import collect_farm_metrics
 from dnaf.reports.pnl_report import PnLReportGenerator
 
@@ -161,6 +162,8 @@ class TelegramBot:
                 asyncio.create_task(self.safe_spawn(self.cmd_pnl(), "PnL"))
             elif text.startswith("/trade"):
                 asyncio.create_task(self.safe_spawn(self.cmd_trade_request(text), "Trade Request"))
+            elif text == "/watchdog":
+                asyncio.create_task(self.safe_spawn(self.cmd_watchdog(), "Watchdog Health"))
             elif text.startswith("/close_force"):
                 asyncio.create_task(self.safe_spawn(self.cmd_close_force(text), "Force Close"))
             elif text.startswith("/close") and not text.startswith("/close_force"):
@@ -301,6 +304,15 @@ class TelegramBot:
         except Exception as e:
             logger.error(f"Status command failed: {e}")
             await self.send_message(f"❌ Error fetching status: {e}")
+
+    async def cmd_watchdog(self):
+        try:
+            await self.send_message("⏳ Checking manual watchdog health...")
+            health = await asyncio.to_thread(collect_watchdog_health)
+            await self.send_message(format_watchdog_health(health))
+        except Exception as e:
+            logger.error(f"Watchdog command failed: {e}")
+            await self.send_message(f"❌ Error checking watchdog health: {e}")
 
     def _parse_money(self, value: str) -> float:
         cleaned = re.sub(r"[^0-9+.\-]", "", value)
