@@ -27,7 +27,8 @@ class ManualHedgeWatchdog:
     Safety model:
     - Bot-originated fills are ignored via the existing PRECLAIM/GRVT ID lock.
     - One GRVT fill results in at most one hedge attempt.
-    - Manual fills are serialized through a single hedge lock to avoid overlap.
+    - Manual fills are deduped durably, but no longer wait for earlier fill
+      confirmations before their own EXT hedge can start.
     """
 
     def __init__(self, env: str = "testnet"):
@@ -41,7 +42,12 @@ class ManualHedgeWatchdog:
 
         self.running = False
         self._inflight_fill_ids: set[str] = set()
-        self._hedge_lock = asyncio.Lock()
+        self._active_hedge_tasks: set[asyncio.Task] = set()
+
+    def _spawn_hedge_task(self, payload: Dict[str, Any]) -> None:
+        task = asyncio.create_task(self._run_claimed_manual_fill(payload))
+        self._active_hedge_tasks.add(task)
+        task.add_done_callback(self._active_hedge_tasks.discard)
 
     async def _ensure_clients(self):
         from dnaf.auth.extended import ExtendedAuth
@@ -231,6 +237,13 @@ class ManualHedgeWatchdog:
                 logger.info(f"🧱 Already claimed fill ignored: {fill_id}")
                 return
 
+            self._spawn_hedge_task(payload)
+        finally:
+            self._inflight_fill_ids.discard(fill_id)
+
+    async def _run_claimed_manual_fill(self, payload: Dict[str, Any]):
+        fill_id = payload["fill_id"]
+        try:
             await self._process_manual_fill(payload)
         except Exception as exc:
             logger.error(f"Error processing fill {fill_id}: {exc}")
@@ -239,8 +252,6 @@ class ManualHedgeWatchdog:
                 state="FAILED",
                 notes=f"UNHANDLED_EXCEPTION: {exc}",
             )
-        finally:
-            self._inflight_fill_ids.discard(fill_id)
 
     async def _process_manual_fill(self, payload: Dict[str, Any]):
         assert self.ext is not None
@@ -255,206 +266,86 @@ class ManualHedgeWatchdog:
         hedge_side = "SELL" if side == "BUY" else "BUY"
         ext_market = f"{asset}-USD"
 
-        async with self._hedge_lock:
-            logger.warning(
-                "🚨 MANUAL FILL DETECTED: %s %s %.8f @ %.8f (order=%s fill=%s)",
-                asset,
-                side,
-                size,
-                price,
-                order_id,
-                fill_id,
-            )
-            sizing = await self._quantize_ext_hedge_size(ext_market, size)
-            hedge_size = sizing["hedge_size"]
-            logger.info(
-                "💊 Executing manual hedge: %s %s %.8f on EXT (requested=%.8f step=%.8f min=%.8f)",
-                asset,
-                hedge_side,
-                hedge_size,
-                size,
-                sizing["step_size"],
-                sizing["min_size"],
-            )
+        logger.warning(
+            "🚨 MANUAL FILL DETECTED: %s %s %.8f @ %.8f (order=%s fill=%s)",
+            asset,
+            side,
+            size,
+            price,
+            order_id,
+            fill_id,
+        )
+        sizing = await self._quantize_ext_hedge_size(ext_market, size)
+        hedge_size = sizing["hedge_size"]
+        logger.info(
+            "💊 Executing manual hedge: %s %s %.8f on EXT (requested=%.8f step=%.8f min=%.8f)",
+            asset,
+            hedge_side,
+            hedge_size,
+            size,
+            sizing["step_size"],
+            sizing["min_size"],
+        )
 
-            trade_id = await self.storage.log_trade(
-                pair=asset,
-                grvt_id=order_id,
-                ext_id="HEDGING",
-                side=side,
-                size=size,
-                p_grvt=price,
-                p_ext=0.0,
-                delta=0.0,
-                status="MANUAL_HEDGE_PENDING",
-                client_id=client_id,
-                diagnostics={
-                    "source": "manual_watchdog",
-                    "fill_id": fill_id,
-                    "trade_id": payload.get("trade_id"),
-                    "raw_fill": payload["raw"],
-                },
-            )
-            await self.storage.finalize_manual_fill_processing(
-                fill_id=fill_id,
-                state="PENDING",
-                trade_id=trade_id,
-            )
+        trade_id = await self.storage.log_trade(
+            pair=asset,
+            grvt_id=order_id,
+            ext_id="HEDGING",
+            side=side,
+            size=size,
+            p_grvt=price,
+            p_ext=0.0,
+            delta=0.0,
+            status="MANUAL_HEDGE_PENDING",
+            client_id=client_id,
+            diagnostics={
+                "source": "manual_watchdog",
+                "fill_id": fill_id,
+                "trade_id": payload.get("trade_id"),
+                "raw_fill": payload["raw"],
+            },
+        )
+        await self.storage.finalize_manual_fill_processing(
+            fill_id=fill_id,
+            state="PENDING",
+            trade_id=trade_id,
+        )
 
-            await self.storage.log_attribution_event(
-                trade_id=trade_id,
-                pair=asset,
-                asset=asset,
-                event_type="MANUAL_FILL_DETECTED",
-                venue="GRVT",
-                metrics={
-                    "fill_id": fill_id,
-                    "trade_id": payload.get("trade_id"),
-                    "order_id": order_id,
-                    "client_id": client_id,
-                    "side": side,
-                    "size": size,
-                    "price": price,
-                    "ext_market": ext_market,
-                    "hedge_size": hedge_size,
-                    "step_size": sizing["step_size"],
-                    "min_size": sizing["min_size"],
-                },
-            )
+        await self.storage.log_attribution_event(
+            trade_id=trade_id,
+            pair=asset,
+            asset=asset,
+            event_type="MANUAL_FILL_DETECTED",
+            venue="GRVT",
+            metrics={
+                "fill_id": fill_id,
+                "trade_id": payload.get("trade_id"),
+                "order_id": order_id,
+                "client_id": client_id,
+                "side": side,
+                "size": size,
+                "price": price,
+                "ext_market": ext_market,
+                "hedge_size": hedge_size,
+                "step_size": sizing["step_size"],
+                "min_size": sizing["min_size"],
+            },
+        )
 
-            if hedge_size <= 0:
-                reason = "EXT_SIZE_BELOW_MIN"
-                diagnostics = {
-                    "source": "manual_watchdog",
-                    "fill_id": fill_id,
-                    "trade_id": payload.get("trade_id"),
-                    "grvt_order_id": order_id,
-                    "sizing": sizing,
-                }
-                await self.storage.update_trade_runtime(
-                    trade_id,
-                    status="MANUAL_HEDGE_PARTIAL",
-                    error_message=reason,
-                    net_delta=size,
-                    diagnostics=diagnostics,
-                )
-                await self.storage.log_attribution_event(
-                    trade_id=trade_id,
-                    pair=asset,
-                    asset=asset,
-                    event_type="MANUAL_HEDGE_RESULT",
-                    venue="EXT",
-                    metrics={
-                        "fill_id": fill_id,
-                        "grvt_order_id": order_id,
-                        "grvt_side": side,
-                        "grvt_price": price,
-                        "ext_side": hedge_side,
-                        "requested_size": size,
-                        "hedge_size": hedge_size,
-                        "filled_size": 0.0,
-                        "residual_size": size,
-                        "success": False,
-                        "reason": reason,
-                        "diagnostics": diagnostics,
-                    },
-                )
-                await self.storage.finalize_manual_fill_processing(
-                    fill_id=fill_id,
-                    state="SKIPPED_TOO_SMALL",
-                    trade_id=trade_id,
-                    notes=reason,
-                )
-                logger.error(
-                    "❌ Manual hedge skipped: %s %s %.8f below EXT minimum",
-                    asset,
-                    hedge_side,
-                    size,
-                )
-                return
-
-            try:
-                result = await self.ext.execute_market_order_smart(
-                    ext_market,
-                    hedge_side,
-                    hedge_size,
-                )
-            except Exception as exc:
-                result = {
-                    "success": False,
-                    "reason": "WATCHDOG_EXCEPTION",
-                    "last_error": str(exc),
-                }
-
+        if hedge_size <= 0:
+            reason = "EXT_SIZE_BELOW_MIN"
             diagnostics = {
                 "source": "manual_watchdog",
                 "fill_id": fill_id,
                 "trade_id": payload.get("trade_id"),
                 "grvt_order_id": order_id,
                 "sizing": sizing,
-                "ext_result": result,
             }
-
-            if result.get("success"):
-                ext_order_id = result.get("order_id", "UNKNOWN")
-                ext_avg_price = self._to_float(result.get("avg_price"))
-                ext_filled = self._to_float(result.get("filled_size"))
-                residual = max(0.0, size - ext_filled)
-                status = "MANUAL_HEDGE_COMPLETE" if residual <= 1e-9 else "MANUAL_HEDGE_PARTIAL"
-
-                await self.storage.update_trade_runtime(
-                    trade_id,
-                    status=status,
-                    ext_order_id=ext_order_id,
-                    price_ext=ext_avg_price,
-                    net_delta=residual,
-                    diagnostics=diagnostics,
-                )
-                await self.storage.log_attribution_event(
-                    trade_id=trade_id,
-                    pair=asset,
-                    asset=asset,
-                    event_type="MANUAL_HEDGE_RESULT",
-                    venue="EXT",
-                    metrics={
-                        "fill_id": fill_id,
-                        "grvt_order_id": order_id,
-                        "grvt_side": side,
-                        "grvt_price": price,
-                        "ext_side": hedge_side,
-                        "ext_order_id": ext_order_id,
-                        "ext_avg_price": ext_avg_price,
-                        "requested_size": size,
-                        "hedge_size": hedge_size,
-                        "filled_size": ext_filled,
-                        "residual_size": residual,
-                        "success": True,
-                        "diagnostics": result.get("diagnostics"),
-                    },
-                )
-                await self.storage.finalize_manual_fill_processing(
-                    fill_id=fill_id,
-                    state="COMPLETE" if status == "MANUAL_HEDGE_COMPLETE" else "PARTIAL",
-                    trade_id=trade_id,
-                    ext_order_id=ext_order_id,
-                )
-                logger.info(
-                    "✅ Manual hedge %s: %s %s %.8f on EXT (order=%s residual=%.8f)",
-                    "complete" if status == "MANUAL_HEDGE_COMPLETE" else "partial",
-                    asset,
-                    hedge_side,
-                    ext_filled,
-                    ext_order_id,
-                    residual,
-                )
-                return
-
-            reason = str(result.get("reason") or result.get("last_error") or "UNKNOWN")
-            ext_order_id = str(result.get("order_id") or "").strip() or None
             await self.storage.update_trade_runtime(
                 trade_id,
-                status="MANUAL_HEDGE_FAILED",
+                status="MANUAL_HEDGE_PARTIAL",
                 error_message=reason,
+                net_delta=size,
                 diagnostics=diagnostics,
             )
             await self.storage.log_attribution_event(
@@ -471,26 +362,145 @@ class ManualHedgeWatchdog:
                     "ext_side": hedge_side,
                     "requested_size": size,
                     "hedge_size": hedge_size,
+                    "filled_size": 0.0,
+                    "residual_size": size,
                     "success": False,
-                    "reason": result.get("reason"),
-                    "last_error": result.get("last_error"),
+                    "reason": reason,
+                    "diagnostics": diagnostics,
+                },
+            )
+            await self.storage.finalize_manual_fill_processing(
+                fill_id=fill_id,
+                state="SKIPPED_TOO_SMALL",
+                trade_id=trade_id,
+                notes=reason,
+            )
+            logger.error(
+                "❌ Manual hedge skipped: %s %s %.8f below EXT minimum",
+                asset,
+                hedge_side,
+                size,
+            )
+            return
+
+        try:
+            result = await self.ext.execute_market_order_smart(
+                ext_market,
+                hedge_side,
+                hedge_size,
+            )
+        except Exception as exc:
+            result = {
+                "success": False,
+                "reason": "WATCHDOG_EXCEPTION",
+                "last_error": str(exc),
+            }
+
+        diagnostics = {
+            "source": "manual_watchdog",
+            "fill_id": fill_id,
+            "trade_id": payload.get("trade_id"),
+            "grvt_order_id": order_id,
+            "sizing": sizing,
+            "ext_result": result,
+        }
+
+        if result.get("success"):
+            ext_order_id = result.get("order_id", "UNKNOWN")
+            ext_avg_price = self._to_float(result.get("avg_price"))
+            ext_filled = self._to_float(result.get("filled_size"))
+            residual = max(0.0, size - ext_filled)
+            status = "MANUAL_HEDGE_COMPLETE" if residual <= 1e-9 else "MANUAL_HEDGE_PARTIAL"
+
+            await self.storage.update_trade_runtime(
+                trade_id,
+                status=status,
+                ext_order_id=ext_order_id,
+                price_ext=ext_avg_price,
+                net_delta=residual,
+                diagnostics=diagnostics,
+            )
+            await self.storage.log_attribution_event(
+                trade_id=trade_id,
+                pair=asset,
+                asset=asset,
+                event_type="MANUAL_HEDGE_RESULT",
+                venue="EXT",
+                metrics={
+                    "fill_id": fill_id,
+                    "grvt_order_id": order_id,
+                    "grvt_side": side,
+                    "grvt_price": price,
+                    "ext_side": hedge_side,
+                    "ext_order_id": ext_order_id,
+                    "ext_avg_price": ext_avg_price,
+                    "requested_size": size,
+                    "hedge_size": hedge_size,
+                    "filled_size": ext_filled,
+                    "residual_size": residual,
+                    "success": True,
                     "diagnostics": result.get("diagnostics"),
                 },
             )
             await self.storage.finalize_manual_fill_processing(
                 fill_id=fill_id,
-                state="FAILED",
+                state="COMPLETE" if status == "MANUAL_HEDGE_COMPLETE" else "PARTIAL",
                 trade_id=trade_id,
                 ext_order_id=ext_order_id,
-                notes=reason,
             )
-            logger.error(
-                "❌ Manual hedge failed: %s %s %.8f on EXT | %s",
+            logger.info(
+                "✅ Manual hedge %s: %s %s %.8f on EXT (order=%s residual=%.8f)",
+                "complete" if status == "MANUAL_HEDGE_COMPLETE" else "partial",
                 asset,
                 hedge_side,
-                hedge_size,
-                reason,
+                ext_filled,
+                ext_order_id,
+                residual,
             )
+            return
+
+        reason = str(result.get("reason") or result.get("last_error") or "UNKNOWN")
+        ext_order_id = str(result.get("order_id") or "").strip() or None
+        await self.storage.update_trade_runtime(
+            trade_id,
+            status="MANUAL_HEDGE_FAILED",
+            error_message=reason,
+            diagnostics=diagnostics,
+        )
+        await self.storage.log_attribution_event(
+            trade_id=trade_id,
+            pair=asset,
+            asset=asset,
+            event_type="MANUAL_HEDGE_RESULT",
+            venue="EXT",
+            metrics={
+                "fill_id": fill_id,
+                "grvt_order_id": order_id,
+                "grvt_side": side,
+                "grvt_price": price,
+                "ext_side": hedge_side,
+                "requested_size": size,
+                "hedge_size": hedge_size,
+                "success": False,
+                "reason": result.get("reason"),
+                "last_error": result.get("last_error"),
+                "diagnostics": result.get("diagnostics"),
+            },
+        )
+        await self.storage.finalize_manual_fill_processing(
+            fill_id=fill_id,
+            state="FAILED",
+            trade_id=trade_id,
+            ext_order_id=ext_order_id,
+            notes=reason,
+        )
+        logger.error(
+            "❌ Manual hedge failed: %s %s %.8f on EXT | %s",
+            asset,
+            hedge_side,
+            hedge_size,
+            reason,
+        )
 
 
 if __name__ == "__main__":

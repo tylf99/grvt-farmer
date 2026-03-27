@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -47,7 +48,14 @@ async def test_watchdog_dedupes_fill_and_normalizes_manual_ui_schema():
     watchdog.storage = AsyncMock()
     watchdog.storage.get_trade_by_grvt_ref = AsyncMock(return_value=None)
     watchdog.storage.claim_manual_fill_processing = AsyncMock(side_effect=[True, False])
-    watchdog._process_manual_fill = AsyncMock()
+    release = asyncio.Event()
+    seen = []
+
+    async def fake_process(payload):
+        seen.append(payload)
+        await release.wait()
+
+    watchdog._process_manual_fill = AsyncMock(side_effect=fake_process)
 
     msg = {
         "data": {
@@ -61,10 +69,13 @@ async def test_watchdog_dedupes_fill_and_normalizes_manual_ui_schema():
     }
 
     await watchdog._on_fill_message(msg)
+    await asyncio.sleep(0)
     await watchdog._on_fill_message(msg)
+    release.set()
+    await asyncio.sleep(0)
 
     watchdog._process_manual_fill.assert_awaited_once()
-    payload = watchdog._process_manual_fill.await_args.args[0]
+    payload = seen[0]
     assert payload["fill_id"] == "fill-42"
     assert payload["asset"] == "HYPE"
     assert payload["side"] == "BUY"
@@ -141,8 +152,55 @@ async def test_watchdog_does_not_treat_prior_manual_row_as_bot_trade():
             }
         }
     )
+    await asyncio.sleep(0)
 
     watchdog._process_manual_fill.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_allows_multiple_claimed_fills_to_run_without_serializing_callback():
+    watchdog = ManualHedgeWatchdog(env="testnet")
+    watchdog.storage = AsyncMock()
+    watchdog.storage.get_trade_by_grvt_ref = AsyncMock(return_value=None)
+    watchdog.storage.claim_manual_fill_processing = AsyncMock(side_effect=[True, True])
+    release = asyncio.Event()
+    started = []
+
+    async def fake_process(payload):
+        started.append(payload["fill_id"])
+        await release.wait()
+
+    watchdog._process_manual_fill = AsyncMock(side_effect=fake_process)
+
+    msg_a = {
+        "data": {
+            "order_id": "manual-a",
+            "trade_id": "fill-a",
+            "instrument": "HYPE_USDT_Perp",
+            "side": "BUY",
+            "size": "1.00",
+            "price": "13.72",
+        }
+    }
+    msg_b = {
+        "data": {
+            "order_id": "manual-b",
+            "trade_id": "fill-b",
+            "instrument": "HYPE_USDT_Perp",
+            "side": "BUY",
+            "size": "2.00",
+            "price": "13.73",
+        }
+    }
+
+    await watchdog._on_fill_message(msg_a)
+    await watchdog._on_fill_message(msg_b)
+    await asyncio.sleep(0)
+
+    assert started == ["fill-a", "fill-b"]
+
+    release.set()
+    await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
