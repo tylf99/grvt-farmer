@@ -1,5 +1,5 @@
 [Unit]
-Description=DNAF Manual Hedge Watchdog (Passive Auditor)
+Description=DNAF Manual Hedge Watchdog
 After=network.target
 
 [Service]
