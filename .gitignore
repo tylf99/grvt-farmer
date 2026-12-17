@@ -57,3 +57,4 @@ pnl_report_individual_trades.csv
 .env.*
 !.env.example
 !.env.sample
+/docs/session_log.md
