@@ -51,3 +51,9 @@ market_data_streams.html
 forensic_audit_*.csv
 mega_audit.csv
 pnl_report_individual_trades.csv
+
+# Local credentials: keep only placeholder templates in Git
+.env
+.env.*
+!.env.example
+!.env.sample
