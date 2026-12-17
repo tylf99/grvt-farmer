@@ -5,8 +5,8 @@
 
 HEARTBEAT_FILE='/tmp/dnaf_heartbeat'
 THRESHOLD=150
-TG_TOKEN='REDACTED_PRIVATE_VALUE'
-CHAT_ID='REDACTED_PRIVATE_VALUE'
+TG_TOKEN="${TELEGRAM_BOT_TOKEN:-${TELEGRAM_TOKEN:-}}"
+CHAT_ID="${TELEGRAM_CHAT_ID:-}"
 TG_URL="https://api.telegram.org/bot$TG_TOKEN/sendMessage"
 
 echo "[$(date)] Starting DNAF Self-Healing Watchdog..."
